@@ -70,18 +70,18 @@ def build(texts=None, ledger=None, now=None, **kw):
 # ------------------------------------------------------- lifecycle pairing
 
 def test_pair_in_flight():
-    t0, t1, now = 1000.0, 1100.0, 1130.0
-    p = build([[run_line(t0, 7), seen_line(t1 - 1, "d1"),
-                queued_line(t1, "d1", size=2)]], now=now)
+    t_seen, t_queued, t_started, now = 1089.0, 1090.0, 1100.0, 1130.0
+    p = build([[run_line(t_started, 7), seen_line(t_seen, "d1"),
+                queued_line(t_queued, "d1", size=2)]], now=now)
     assert len(p["in_flight"]) == 1
     r = p["in_flight"][0]
     assert r["run_id"] == 7 and r["in_flight"] is True and r["status"] is None
     assert r["elapsed_s"] == 30.0
-    assert r["queued_iso"] == ts(t1) and r["queue_position"] == 2
+    assert r["queued_iso"] == ts(t_queued) and r["queue_position"] == 2
     assert p["assignments"] == {"masoudghanbarii/R#30": {
         "run_id": 7, "issue": 30, "repo": "masoudghanbarii/R",
         "event": "issues", "action": "opened",
-        "started_iso": ts(t0), "elapsed_s": 30.0}}
+        "started_iso": ts(t_started), "elapsed_s": 30.0}}
 
 
 def test_pair_finished():
