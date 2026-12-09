@@ -4,6 +4,10 @@
   <img src="docs/assets/spiral-logo.png" alt="Spiral — thin coil logo" width="160">
 </p>
 
+<p align="center">
+  <a href="https://github.com/masoudghanbarii/spiral/actions/workflows/ci.yml"><img src="https://github.com/masoudghanbarii/spiral/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+</p>
+
 <p align="center"><b>Spiral — the loop engine's mission control</b></p>
 
 Lifecycle visibility for the agent fleet (the `issue-agent` daemon on this
