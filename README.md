@@ -1,5 +1,11 @@
 # software_factory
 
+<p align="center">
+  <img src="docs/assets/spiral-logo.png" alt="Spiral — thin coil logo" width="160">
+</p>
+
+<p align="center"><b>Spiral — the loop engine's mission control</b></p>
+
 Lifecycle visibility for the agent fleet (the `issue-agent` daemon on this
 machine): which issues have agents **assigned**, where in the lifecycle each
 run sits — `event_seen → queued → run_started → (model retries) → agent_exit →
