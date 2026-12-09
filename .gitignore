@@ -1,0 +1,10 @@
+# runtime artifacts
+*.log
+*.state
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+
+# dashboard scratch fixtures
+/tmp/
