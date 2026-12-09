@@ -1,6 +1,6 @@
 # Agent lifecycle UI — loopback dashboard for the issue-agent fleet, shipped in a new dedicated repo (2026-12-09)
 
-Status: **PENDING** — implementation in flight on `ship/agent-lifecycle-ui` (flip to: `Status: **SHIPPED** — <merge-sha> (<date>)` via one-line sed + `docs(ship)` commit).
+Status: **SHIPPED** — 15096bedc0773e543ac4420ad01567ac3162823e (2026-12-09). PR #1 merged after green CI (run 48419172769 + post-merge run 48419490768); released as `v0.1.0` (no-CD: release = tagged artifact; deployment = local run per README).
 
 Scope: the NEW repo `software_factory` only (`edea10f` seed: stdlib server + pure core, ubuntu-latest CI). Non-goals: any change to the `issue-agent` daemon (`/Users/hmac/repositories/issue-agent/agent_daemon.py`, read-only source of truth), any production/cloud deployment, any non-stdlib dependency.
 
