@@ -16,10 +16,37 @@ python3 scripts/agent_dashboard.py --port 8321
 # open http://127.0.0.1:8321
 ```
 
-Reads the daemon's on-disk truth only (ledger file + `logs/launchd.out.log` +
-`logs/runs/*.log` under the issue-agent checkout — paths configurable via CLI
-flags/env; never writes them). Malformed lines degrade to a `parse_errors`
-counter; the server never crashes on a bad line.
+Flags: `--port 8321`, `--bind 127.0.0.1` (loopback only — any other value
+refuses with exit 2), `--ledger <path>`, `--logs-dir <dir>`,
+`--daemon-log <path>`, `--daemon-dir <dir>`. Every flag has an env
+override: `AGENT_DASHBOARD_PORT|BIND|LEDGER|LOGS_DIR|DAEMON_LOG|DAEMON_DIR`
+(the daemon home is also discovered at `~/repositories/issue-agent`, or
+`ISSUE_AGENT_DIR`). With no flags it reads, read-only:
+
+- `<daemon>/logs/daemon.jsonl` (+ its `.1` rotation, plus the byte-identical
+  `launchd.out.log` stdout mirror under the same dir — exact-duplicate lines
+  are deduped);
+- `<daemon>/state/ledger.json` (the daemon's `Ledger(LEDGER_PATH)` path) —
+  auto-discovery of `ledger*.json` candidates under the daemon dir, all
+  candidates listed in the payload as `ledger_sources`.
+
+Malformed lines degrade to a `parse_errors` counter; the server never
+crashes on a bad line. Missing sources (fresh machine) render empty
+sections with `stream.health: "no-data"`. Huge logs are tail-read (last
+5000 lines per file, last 2 MiB per file).
+
+## `/api/lifecycle` contract
+
+```json
+{
+  "in_flight": [],
+  "queue": [],
+  "recent_runs": [],
+  "stream": {"health": "up", "last_open": null, "last_error": null, "gap_s": null},
+  "daemon": {"pid": 0, "version": 1, "model_chain": [], "uptime_s": 0.0},
+  "parse_errors": 0
+}
+```
 
 ## Layout
 
@@ -32,5 +59,8 @@ counter; the server never crashes on a bad line.
 
 ## Status
 
-Ground floor seeded from the issue-agent prototype; completion ship in
-progress (see `docs/handoffs/`).
+Implemented (pairing, queue, stream health, CLI + config paths) and
+CI-gated (`pytest` on ubuntu-latest — `master` pushes + PRs). Driving
+handoff: `docs/handoffs/2026-12-09_agent_lifecycle_ui_handoff.md`. Release =
+this repo's tagged artifact (no CD target; run locally per the section
+above).
