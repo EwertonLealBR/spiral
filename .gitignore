@@ -11,3 +11,6 @@ __pycache__/
 
 # rust build artifacts (Cargo.lock IS committed)
 target/
+
+# local CI output (scripts/ci.sh)
+.ci-artifacts/
