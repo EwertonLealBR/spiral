@@ -1,4 +1,4 @@
-# software_factory
+# Spiral
 
 <p align="center">
   <img src="docs/assets/spiral-logo.png" alt="Spiral — thin coil logo" width="160">
