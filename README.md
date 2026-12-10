@@ -1,4 +1,5 @@
-# Spiral
+# Spiral - Your Local Software Factory
+
 
 <p align="center">
   <img src="docs/assets/spiral-logo-animated.gif" alt="Spiral logo: a spiral breaking out of its square, which tilts into a climbing helix and returns to the logo" width="200">
