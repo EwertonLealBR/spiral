@@ -322,10 +322,7 @@ fn write_cursors(path: &Path, offsets: &Map<String, Value>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<<< HEAD
 
-=======
->>>>>>> c933494 (feat(sweep): delivery-quality gaps open one factory-improvement issue each in mode=on — the H1 wiring (#92))
     use std::path::PathBuf;
 
     /// A v1 cursor (no schema, stale offsets) must not block the bump on
@@ -343,14 +340,8 @@ mod tests {
         std::fs::create_dir_all(&home).expect("home");
         std::fs::create_dir_all(&logs).expect("logs");
         let line = "{\"ts\":\"2026-12-12T21:06:24+00:00\",\"kind\":\"notify_only\",\
-<<<<<<< HEAD
                     \"repo\":\"o/r\",\"issue\":50,\"action\":\"closed\"}\n";
         std::fs::write(logs.join("daemon.jsonl"), line).expect("log");
-=======
-              \"repo\":\"o/r\",\"issue\":50,\"action\":\"closed\"}\n"
-            .to_string();
-        std::fs::write(logs.join("daemon.jsonl"), line.clone()).expect("log");
->>>>>>> c933494 (feat(sweep): delivery-quality gaps open one factory-improvement issue each in mode=on — the H1 wiring (#92))
 
         let store = TraceStore::open(PathBuf::from(&home).join("store")).expect("store");
         // Simulate the pre-#90 world: schema absent, live file consumed.
