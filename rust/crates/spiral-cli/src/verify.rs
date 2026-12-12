@@ -10,6 +10,7 @@
 use serde_json::json;
 use spiral_core::delivery::{classify, delivery_gap_span, delivery_verified_span, DeliveryVerdict};
 use spiral_core::factory::Mode;
+use spiral_core::delivery_gaps::{openings_due, Opening};
 use spiral_core::intake::iso;
 use spiral_core::span::Span;
 use spiral_exec::deliveries::{DeliverySource, GhDeliverySource, Swept};
@@ -67,7 +68,9 @@ pub fn verify_deliveries_with(
         Ok((factory, _, version)) => (factory, version),
         Err(e) => return Err(format!("cannot load the factory definition: {e:?}")),
     };
-    if verify_mode_gate(factory.modes.delivery) != 0 {
+    // Shadow = compute + report; on = also open the improvement issues.
+    let shadow = !matches!(factory.modes.delivery, Mode::On);
+    if matches!(factory.modes.delivery, Mode::Off) {
         eprintln!("delivery verification is off — refusing to start (ADR-0001 D10)");
         return Ok(2);
     }
