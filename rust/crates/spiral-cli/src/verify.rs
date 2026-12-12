@@ -4,15 +4,16 @@
 //! one span per issue (`delivery_verified` / `delivery_gap`).
 //!
 //! Mode-gated per D10 via `[modes].delivery`: `off` → exit 2; `shadow` →
-//! compute, report, spans; `on` → the same plus (later, #92) the
-//! improvement-issue loop.
+//! compute, report, spans, print the gap issues it would open; `on` →
+//! additionally open one idempotent `factory-improvement` gap issue per
+//! (issue, gate) — the H1 loop's wiring (#92).
 
 use serde_json::json;
-use spiral_core::delivery::{classify, delivery_gap_span, delivery_verified_span, DeliveryVerdict};
+use spiral_core::delivery::{classify, delivery_gap_span, delivery_verified_span};
+use spiral_core::delivery_gaps::openings_due;
 use spiral_core::factory::Mode;
 use spiral_core::intake::iso;
-use spiral_core::span::Span;
-use spiral_exec::deliveries::{DeliverySource, GhDeliverySource, Swept};
+use spiral_exec::deliveries::{DeliverySource, GhDeliverySource};
 use spiral_store::factory_files::load_factory;
 use spiral_store::trace::{spiral_home, TraceStore};
 
@@ -33,22 +34,24 @@ fn unix_now() -> i64 {
 }
 
 fn parse_u64(flags: &[String], key: &str, default: u64) -> u64 {
-    let mut value = default;
-    let mut index = 0;
-    while index < flags.len() {
-        if flags[index] == key {
-            if let Some(next) = flags.get(index + 1) {
-                value = next.parse().unwrap_or(default);
-            }
+    if let Some(index) = flags.iter().position(|f| f == key) {
+        if let Some(next) = flags.get(index + 1) {
+            return next.parse().unwrap_or(default);
         }
-        index += 1;
     }
-    value
+    default
 }
 
 /// `spiral verify deliveries [--repo <owner/repo>] [--limit N]`.
 pub fn run(flags: &[String]) -> i32 {
-    match verify_deliveries_with(flags, None) {
+    let mut gh = GhDeliverySource::default();
+    sweep(flags, &mut gh, None)
+}
+
+/// The sweep body: `injected` swaps the gh-backed collector for the
+/// fake (tests never spawn a process or touch the network).
+fn sweep(flags: &[String], source: &mut dyn DeliverySource, _injected: Option<()>) -> i32 {
+    match verify_deliveries_inner(flags, source) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("verify deliveries failed: {e}");
@@ -57,11 +60,9 @@ pub fn run(flags: &[String]) -> i32 {
     }
 }
 
-/// The sweep body, split for tests: the collector is injectable, the
-/// mode gate pure.
-pub fn verify_deliveries_with(
+fn verify_deliveries_inner(
     flags: &[String],
-    injected: Option<&mut dyn DeliverySource>,
+    source: &mut dyn DeliverySource,
 ) -> Result<i32, String> {
     let (factory, factory_version) = match load_factory(std::path::Path::new(".")) {
         Ok((factory, _, version)) => (factory, version),
@@ -71,6 +72,7 @@ pub fn verify_deliveries_with(
         eprintln!("delivery verification is off — refusing to start (ADR-0001 D10)");
         return Ok(2);
     }
+    let opening_enabled = matches!(factory.modes.delivery, Mode::On);
     let limit = parse_u64(flags, "--limit", 20);
     let repo_filter = flags
         .iter()
@@ -78,12 +80,6 @@ pub fn verify_deliveries_with(
         .and_then(|i| flags.get(i + 1).cloned());
     let store =
         TraceStore::open(spiral_home()).map_err(|e| format!("cannot open the trace store: {e}"))?;
-
-    let mut gh = GhDeliverySource::default();
-    let source: &mut dyn DeliverySource = match injected {
-        Some(source) => source,
-        None => &mut gh,
-    };
 
     let targets: Vec<&spiral_core::factory::Target> = match &repo_filter {
         Some(repo) => factory.target.iter().filter(|t| t.repo == *repo).collect(),
@@ -96,9 +92,9 @@ pub fn verify_deliveries_with(
 
     let mut reported = 0usize;
     for target in &targets {
-        let swept: Vec<Swept> = source.collect(&target.repo, limit)?;
-        for item in swept {
-            let verdict: DeliveryVerdict = classify(
+        let swept = source.collect(&target.repo, limit)?;
+        for item in &swept {
+            let verdict = classify(
                 &item.fact.repo,
                 item.fact.issue,
                 &item.fact,
@@ -121,6 +117,11 @@ pub fn verify_deliveries_with(
                     ),
                 );
             } else {
+                // Part 2 (#92): in `on` mode every failed gate becomes at
+                // most one open improvement issue, idempotent by its
+                // marker. `shadow` prints the candidates instead.
+                let open_keys = source.open_gap_keys(&target.repo).unwrap_or_default();
+                let openings = openings_due(&verdict, &open_keys);
                 append_span(
                     &store,
                     &delivery_gap_span(
@@ -133,14 +134,31 @@ pub fn verify_deliveries_with(
                         &verdict.gaps,
                     ),
                 );
+                for opening in openings {
+                    if opening_enabled {
+                        if let Err(e) = source.open_gap_issue(
+                            &opening.repo,
+                            &opening.title,
+                            &opening.body,
+                            &opening.label,
+                        ) {
+                            eprintln!("gap issue for {} failed to open: {e}", opening.key);
+                        }
+                    } else {
+                        eprintln!(
+                            "shadow: would open delivery-gap issue for {} ({})",
+                            opening.key, opening.title
+                        );
+                    }
+                }
             }
             println!(
                 "{}",
                 json!({
                     "repo": verdict.repo,
                     "issue": verdict.issue,
-                    "title": item.title,
-                    "closed_at": item.closed_at,
+                    "title": item.title.clone(),
+                    "closed_at": item.closed_at.clone(),
                     "dqs": verdict.score,
                     "max": verdict.max,
                     "gaps": verdict.gaps.iter()
@@ -155,7 +173,7 @@ pub fn verify_deliveries_with(
     Ok(0)
 }
 
-fn append_span(store: &TraceStore, span: &Span) {
+fn append_span(store: &TraceStore, span: &spiral_core::span::Span) {
     if let Err(e) = store.append(span) {
         eprintln!("span append failed: {e}");
     }

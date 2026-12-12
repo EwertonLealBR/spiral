@@ -26,6 +26,18 @@ pub struct Swept {
 pub trait DeliverySource {
     fn collect(&mut self, repo: &str, limit: u64) -> Result<Vec<Swept>, String>;
     fn probe(&mut self, url: &str) -> Result<bool, String>;
+    /// The idempotency keys (`<repo>#<issue>/<gate>`) of the currently
+    /// OPEN delivery-gap issues (spiral #92). The key body carries the
+    /// `spiral:delivery-gap:"<key>"` marker.
+    fn open_gap_keys(&mut self, repo: &str) -> Result<std::collections::BTreeSet<String>, String>;
+    /// Open one `factory-improvement` gap issue; returns its number.
+    fn open_gap_issue(
+        &mut self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        label: &str,
+    ) -> Result<u64, String>;
 }
 
 /// The gh-backed source (the sweep's real edge).
@@ -281,6 +293,61 @@ impl DeliverySource for GhDeliverySource {
         self.sweep_repository(repo, limit)
     }
 
+    fn open_gap_keys(&mut self, repo: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        let v = self.gh_json(&[
+            "issue",
+            "list",
+            "-R",
+            repo,
+            "--state",
+            "open",
+            "--label",
+            "factory-improvement",
+            "--limit",
+            "60",
+            "--json",
+            "body",
+        ])?;
+        let mut keys = std::collections::BTreeSet::new();
+        if let Some(items) = v.as_array() {
+            for item in items {
+                let Some(body) = item.get("body").and_then(Value::as_str) else {
+                    continue;
+                };
+                let needle = "spiral:delivery-gap:\"";
+                let Some(start) = body.find(needle) else {
+                    continue;
+                };
+                let tail = &body[start + needle.len()..];
+                if let Some(end) = tail.find('"') {
+                    keys.insert(tail[..end].to_string());
+                }
+            }
+        }
+        Ok(keys)
+    }
+
+    fn open_gap_issue(
+        &mut self,
+        repo: &str,
+        title: &str,
+        body: &str,
+        label: &str,
+    ) -> Result<u64, String> {
+        let url = self
+            .gh_json(&[
+                "issue", "create", "-R", repo, "--title", title, "--body", body, "--label", label,
+            ])?
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        url.rsplit('/')
+            .next()
+            .and_then(|p| p.parse::<u64>().ok())
+            .ok_or_else(|| format!("issue create returned {url}"))
+    }
+
     fn probe(&mut self, url: &str) -> Result<bool, String> {
         let code = Command::new("curl")
             .args(["-s", "-o", "/dev/null", "-w", "%{http_code}", url])
@@ -297,9 +364,30 @@ impl DeliverySource for GhDeliverySource {
 pub struct FakeDeliverySource {
     pub rows: Vec<Swept>,
     pub probe_ok: bool,
+    /// The marker keys the test seeds as already-open gap issues.
+    pub open_gap_bodies: std::collections::BTreeSet<String>,
+    /// The titles the fake recorded when the loop opened gap issues.
+    pub created: Vec<String>,
 }
 
 impl DeliverySource for FakeDeliverySource {
+    fn open_gap_keys(&mut self, _repo: &str) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(std::collections::BTreeSet::from_iter(
+            self.open_gap_bodies.iter().cloned(),
+        ))
+    }
+
+    fn open_gap_issue(
+        &mut self,
+        _repo: &str,
+        title: &str,
+        _body: &str,
+        _label: &str,
+    ) -> Result<u64, String> {
+        self.created.push(title.to_string());
+        Ok(self.created.len() as u64)
+    }
+
     fn collect(&mut self, repo: &str, limit: u64) -> Result<Vec<Swept>, String> {
         Ok(self
             .rows
