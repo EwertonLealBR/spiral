@@ -265,3 +265,74 @@ pub fn delivery_gap_span(
         ]),
     )
 }
+
+// ------------------------------------------------------ visibility (#93)
+
+/// The per-issue delivery-quality rows, folded from the delivery spans
+/// the sweep appended (kind `delivery_verified` / `delivery_gap`):
+/// `[{item, dqs, max, gaps}]` — the lifecycle API's
+/// `delivery_quality` section and the metrics distribution both read
+/// this shape (issue #93).
+pub fn delivery_quality_rows(spans: &[Span]) -> Vec<serde_json::Value> {
+    let mut rows = Vec::new();
+    for span in spans {
+        let (dqs, max) = match (
+            span.attrs.get("dqs").and_then(|v| v.as_u64()),
+            span.attrs.get("max").and_then(|v| v.as_u64()),
+        ) {
+            (Some(d), Some(m)) => (d, m),
+            _ => continue,
+        };
+        let kind = match span.kind.as_str() {
+            "delivery_verified" | "delivery_gap" => span.kind.as_str(),
+            _ => continue,
+        };
+        let gaps: Vec<serde_json::Value> = span
+            .attrs
+            .get("gaps")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let item = span
+            .item
+            .as_ref()
+            .map(|i| i.to_string())
+            .unwrap_or_default();
+        rows.push(json!({
+            "item": item,
+            "dqs": dqs,
+            "max": max,
+            "state": kind, // delivery_verified | delivery_gap
+            "gaps": gaps,
+        }));
+    }
+    rows
+}
+
+/// The fleet distribution over the delivery-quality rows: the counts of
+/// fully-verified (DQS == max) and gapped items, and the average DQS
+/// ratio. Empty input → an all-zero summary.
+pub fn delivery_quality_summary(rows: &[serde_json::Value]) -> serde_json::Value {
+    let (mut verified, mut gapped, mut dqs, mut max) = (0u64, 0u64, 0f64, 0f64);
+    for row in rows {
+        if let (Some(d), Some(m)) = (
+            row.get("dqs").and_then(|v| v.as_u64()),
+            row.get("max").and_then(|v| v.as_u64()),
+        ) {
+            if row.get("state").and_then(|v| v.as_str()) == Some("delivery_verified") {
+                verified += 1;
+            } else {
+                gapped += 1;
+            }
+            dqs += d as f64;
+            max += m as f64;
+        }
+    }
+    let ratio = if max > 0.0 { dqs / max } else { 0.0 };
+    json!({
+        "verified": verified,
+        "gapped": gapped,
+        "ratio": (ratio * 1000.0).round() / 1000.0,
+        "issues": rows.len(),
+    })
+}
