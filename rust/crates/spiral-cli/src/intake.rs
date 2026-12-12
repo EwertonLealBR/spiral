@@ -1,0 +1,360 @@
+//! `spiral intake` — the relay intake of the factory (ADR-0001 D1, issue
+//! #40, ADR-0001 Phase 5). Subscribes to the smee.io relay of the GitHub
+//! webhook, verifies every event's `X-Hub-Signature-256` against the
+//! hook secret, and runs the nine-gate pipeline of the Python daemon
+//! (see [`spiral_core::intake`]): a signed event is deduplicated,
+//! allowed through the author and anti-loop gates, rate-checked against
+//! the cooldown and the hourly cap, and queued as a run — every
+//! judgement it makes is appended as a span (`event_seen`, `queued`,
+//! `skipped`, `notify_only`, `queue_full_drop`; the connection lifecycle
+//! as fleet-level `stream_*` spans).
+//!
+//! The capability is off unless `[modes] intake = "on"` in
+//! `factory/factory.toml` under the current directory: any other mode
+//! exits 2 before the relay is touched (issue #40). The relay URL and
+//! the hook secret come from `$SPIRAL_HOME`/`local.toml` (`[intake]
+//! relay_url`, `hook_secret`) and live at the edge: neither is ever
+//! printed or put in a span — an event's failure is a named reason, a
+//! stream's break is an exit-code class, nothing more.
+//!
+//! The loop runs until it is interrupted. A full queue is the intake's
+//! whole output: handing the queued jobs to the runner is D2 (ADR-0001
+//! D3), not this command.
+
+use spiral_core::factory::{Factory, Mode};
+use spiral_core::intake::{
+    admit, event_seen_span, notify_only_span, parse_sse, queue_full_drop_span, queued_span,
+    skipped_span, stream_error_span, stream_open_span, stream_recovered_span,
+    verify_signature_relayed, Admit, IntakeState, SkipReason, SseEvent, WebhookEvent,
+};
+use spiral_core::lifecycle::iso;
+use spiral_core::span::Span;
+use spiral_exec::stream::{reconnect_backoff_s, CurlEventSourceFactory, EventSource, SseOpener};
+use spiral_store::factory_files::load_factory;
+use spiral_store::trace::{spiral_home, TraceStore};
+use std::path::Path;
+
+use crate::serve;
+
+/// Run the intake command; returns the process exit code.
+///
+/// Factory and invariants are read under the current directory, the
+/// trace store under `$SPIRAL_HOME` (`~/.spiral` by default): the same
+/// resolution `spiral run`, `spiral ingest` and `spiral score` walk. An
+/// unloadable factory is an unrunnable intake — exit 2, like the run.
+pub fn run(flags: &[String]) -> i32 {
+    run_with(&spiral_home(), Path::new("."), flags)
+}
+
+/// [`run`] with the edges spelled out (the tests' in-process entry).
+/// The gates spawn nothing: mode and configuration are decided before
+/// any process exists or any connection is made.
+pub fn run_with(home: &Path, repo_root: &Path, flags: &[String]) -> i32 {
+    if let Some(other) = flags.first() {
+        eprintln!("spiral: unrecognized flag: {other}");
+        return 2;
+    }
+
+    // The factory under the checkout: targets, trusted authors, budgets
+    // and the capability's mode. Nothing runs without it.
+    let (factory, version) = match load_factory(repo_root) {
+        Ok((factory, _, version)) => (factory, version),
+        Err(e) => {
+            eprintln!("spiral intake: factory files could not be loaded: {e:?}");
+            return 2;
+        }
+    };
+    // The capability gate (issue #40): the intake only runs when it is
+    // turned on.
+    if factory.modes.intake != Mode::On {
+        eprintln!(
+            "spiral intake: the intake capability is off; \
+             set [modes] intake = \"on\" in factory.toml to turn it on"
+        );
+        return 2;
+    }
+    // The relay configuration, from the local home only (issue #40).
+    let (relay_url, hook_secret) = match intake_from_local_toml(&home.join(LOCAL_TOML)) {
+        Some(config) => config,
+        None => {
+            eprintln!(
+                "spiral intake: the relay configuration is missing; \
+                 set [intake] relay_url and hook_secret in {} under the spiral home",
+                LOCAL_TOML
+            );
+            return 2;
+        }
+    };
+
+    let store = match TraceStore::open(home) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("spiral intake: could not open the trace store: {e}");
+            return 1;
+        }
+    };
+
+    // The shipped connection: one `curl` per (re)connect, until the
+    // interrupt. Neither the URL nor the secret is named past this
+    // point — the loop's spans and messages carry classes only.
+    let opener = CurlEventSourceFactory::new(&relay_url);
+    let mut now_fn = serve::system_now_f64;
+    let mut sleep_fn = |seconds: u64| std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let mut stop_fn = || false;
+    let mut hooks = LoopHooks {
+        now: &mut now_fn,
+        sleep: &mut sleep_fn,
+        stop: &mut stop_fn,
+    };
+    stream_loop(
+        &opener,
+        &hook_secret,
+        &store,
+        &factory,
+        &version,
+        &mut hooks,
+    );
+    0
+}
+
+/// The `local.toml` name of the relay configuration (issue #40), under
+/// the spiral home: the file `opencode_path` lives in too.
+const LOCAL_TOML: &str = "local.toml";
+
+/// Read `[intake] relay_url` and `hook_secret` out of a `local.toml` —
+/// the pure read [`intake_config`] makes. `None` is no relay configured
+/// and the caller refuses to run (issue #40).
+fn intake_from_local_toml(path: &Path) -> Option<(String, String)> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let config = spiral_core::intake::intake_config(&text)?;
+    Some((config.relay_url, config.hook_secret))
+}
+
+/// The reconnector loop's injectable edges (the tests call the loop
+/// with a scripted opener and a scripted clock; the shipped command
+/// uses the real clock, a real sleep and a run that never stops):
+/// `now` is the epoch source, `sleep` the backoff waiter, `stop` the
+/// loop's only exit.
+pub struct LoopHooks<'a> {
+    /// The epoch seconds of the moment (the core takes the clock as a
+    /// parameter; ADR-0001 D2).
+    pub now: &'a mut dyn FnMut() -> f64,
+    /// Sleep at least `seconds` — the reconnect backoff's number.
+    pub sleep: &'a mut dyn FnMut(u64),
+    /// Whether the loop should return (the tests' end; the shipped
+    /// command never stops on its own).
+    pub stop: &'a mut dyn FnMut() -> bool,
+}
+
+/// The intake loop (issue #40). Until `stop`: open the stream, emit
+/// `stream_open` (the first connect) or `stream_recovered` (a reopen
+/// after a break, with the gap in seconds), frame the lines into events
+/// and judge each through the gates. A break or a failed open is a
+/// `stream_error` span with a safe class; the next attempt waits
+/// [`reconnect_backoff_s`] seconds — 1 after the first break, doubling
+/// to 60. The loop returns the intake state it ended with (the tests'
+/// evidence; the shipped command lets it go with the process).
+pub fn stream_loop<O: SseOpener>(
+    opener: &O,
+    secret: &str,
+    store: &TraceStore,
+    factory: &Factory,
+    version: &str,
+    hooks: &mut LoopHooks<'_>,
+) -> IntakeState {
+    let mut state = IntakeState::default();
+    let mut attempt: u64 = 0;
+    let mut ever_opened = false;
+    let mut broken_at: Option<f64> = None;
+    let mut pending: Vec<String> = Vec::new();
+
+    loop {
+        match opener.open() {
+            Some(mut source) => {
+                let epoch = (hooks.now)();
+                if !ever_opened {
+                    // The first connect of the process: `broken_at` can
+                    // only be set after a first open, so None is given.
+                    append(store, &stream_open_span(&stamp(epoch), version));
+                    ever_opened = true;
+                } else if let Some(since) = broken_at.take() {
+                    // A reopen after a break: the gap since it broke.
+                    append(
+                        store,
+                        &stream_recovered_span(epoch - since, &stamp(epoch), version),
+                    );
+                }
+                attempt = 0;
+
+                // The read loop: frame the lines into SSE events.
+                loop {
+                    match source.next_line() {
+                        Some(line) => {
+                            let line = line.trim_end_matches('\r').to_string();
+                            if line.is_empty() {
+                                // A blank line closes a frame — an SSE
+                                // frame with nothing in it is no event.
+                                if !pending.is_empty() {
+                                    let frame = std::mem::take(&mut pending);
+                                    judge_frame(
+                                        &parse_sse(&frame),
+                                        secret,
+                                        store,
+                                        factory,
+                                        version,
+                                        &mut state,
+                                        hooks,
+                                    );
+                                }
+                            } else {
+                                pending.push(line);
+                            }
+                        }
+                        None => {
+                            // A last frame without a trailing blank is
+                            // still a frame.
+                            if !pending.is_empty() {
+                                let frame = std::mem::take(&mut pending);
+                                judge_frame(
+                                    &parse_sse(&frame),
+                                    secret,
+                                    store,
+                                    factory,
+                                    version,
+                                    &mut state,
+                                    hooks,
+                                );
+                            }
+                            let epoch = (hooks.now)();
+                            broken_at = Some(epoch);
+                            let class = source
+                                .last_error()
+                                .unwrap_or_else(|| "stream_closed".into());
+                            append(store, &stream_error_span(&class, &stamp(epoch), version));
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                // The open failed before any stream existed; the first
+                // failures carry `stream_error` too.
+                if !ever_opened {
+                    let epoch = (hooks.now)();
+                    append(
+                        store,
+                        &stream_error_span(
+                            &opener.open_error().unwrap_or_else(|| "open_failed".into()),
+                            &stamp(epoch),
+                            version,
+                        ),
+                    );
+                }
+            }
+        }
+
+        // The backoff between (re)connects…
+        (hooks.sleep)(reconnect_backoff_s(attempt));
+        attempt += 1;
+        // …and the loop's only exit.
+        if (hooks.stop)() {
+            return state;
+        }
+    }
+}
+
+/// Judge every event of one SSE frame (issue #40; the gates run in the
+/// order the issue gives): the transport's signature gate first, the
+/// delivery's being-seen bookkeeping, then the nine-gate [`admit`],
+/// every verdict with its own span. One event's problems are never the
+/// loop's: an append that fails is a stderr line, and the stream goes
+/// on.
+fn judge_frame(
+    events: &[SseEvent],
+    secret: &str,
+    store: &TraceStore,
+    factory: &Factory,
+    version: &str,
+    state: &mut IntakeState,
+    hooks: &mut LoopHooks<'_>,
+) {
+    for sse in events {
+        let webhook = WebhookEvent::parse(sse);
+        // The transport gate (snapshot §1): fail-closed. A missing
+        // header is as good as a wrong signature.
+        let header = webhook.signature.as_deref().unwrap_or("");
+        if !verify_signature_relayed(secret, &sse.data, webhook.body.as_ref(), header) {
+            let epoch = (hooks.now)();
+            append(
+                store,
+                &skipped_span(
+                    &webhook,
+                    SkipReason::BadSignature,
+                    None,
+                    &stamp(epoch),
+                    version,
+                ),
+            );
+            continue;
+        }
+        // A signed delivery is seen, whatever the gates then say — the
+        // event's arrival span, before the read-only [`admit`].
+        let epoch = (hooks.now)();
+        append(store, &event_seen_span(&webhook, &stamp(epoch), version));
+
+        match admit(&webhook, state, factory, epoch) {
+            Admit::Queue(job) => {
+                // The queue carries the bookkeeping with it (the seen
+                // record, the item's last-enqueue time, the hourly cap
+                // window).
+                state.record_queued(job.clone(), epoch);
+                append(store, &queued_span(&job, &stamp(epoch), version));
+            }
+            // Full is a drop, not a skip (snapshot §9): its own kind.
+            Admit::Skip(SkipReason::QueueFull) => {
+                state.record_seen(&webhook.delivery, epoch);
+                append(
+                    store,
+                    &queue_full_drop_span(&webhook, &stamp(epoch), version),
+                );
+            }
+            Admit::Skip(reason) => {
+                state.record_seen(&webhook.delivery, epoch);
+                // The cooldown carries the remaining seconds it holds
+                // (snapshot §7); the other reasons carry nothing.
+                let remaining = match reason {
+                    SkipReason::Cooldown => webhook.item().and_then(|item| {
+                        state.cooldown_remaining(&item, epoch, factory.budgets.cooldown_seconds)
+                    }),
+                    _ => None,
+                };
+                append(
+                    store,
+                    &skipped_span(&webhook, reason, remaining, &stamp(epoch), version),
+                );
+            }
+            Admit::NotifyOnly => {
+                state.record_seen(&webhook.delivery, epoch);
+                append(store, &notify_only_span(&webhook, &stamp(epoch), version));
+            }
+        }
+    }
+}
+
+/// One span into the store; an append problem is a stderr line and
+/// nothing more — a store hiccup may not stop the stream.
+fn append(store: &TraceStore, span: &Span) {
+    if let Err(e) = store.append(span) {
+        eprintln!(
+            "spiral intake: could not append the {} span: {e}",
+            span.kind
+        );
+    }
+}
+
+/// The span timestamp of an epoch (RFC 3339 UTC); an unreadable clock
+/// leaves it empty — the store's validation logs that span, and the
+/// stream goes on.
+fn stamp(epoch: f64) -> String {
+    iso(Some(epoch)).unwrap_or_default()
+}

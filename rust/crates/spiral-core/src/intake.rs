@@ -1,0 +1,907 @@
+//! spiral_core::intake — the pure half of the intake capability
+//! (ADR-0001 D1, issue #40, Phase 5). The Python daemon's front door,
+//! ported: parse an SSE frame from the relay, verify the webhook
+//! signature, and decide what an event may do — run, only notify, or be
+//! skipped with a named reason.
+//!
+//! The gate pipeline and every effective value follow the owner-provided
+//! snapshot at `docs/adr/0001/assets/daemon-snapshot/` (the behavioural
+//! contract of the Python `issue-agent` daemon), reordered per the issue:
+//!
+//!   1. the repo is a factory target (and names a work item),
+//!   2. the action is subscribed,
+//!   3. the delivery id was not seen before,
+//!   4. the sender is in `trusted_authors`,
+//!   5. an issue comment does not carry the daemon marker,
+//!   6. the action is not notify-only,
+//!   7. the per-item cooldown has passed,
+//!   8. the hourly cap is not reached,
+//!   9. the queue is not full.
+//!
+//! Every skip names its reason and is never silent; a full queue drops the
+//! new event under its own span kind (`queue_full_drop`). Relay
+//! configuration — the relay URL and hook secret — lives at the edge and
+//! is never part of a span; signature verification here takes the secret
+//! as a parameter. Nothing in this module reads a file, a clock or a
+//! process: time arrives as `now`, bytes arrive as parameters (ADR-0001
+//! D2).
+
+use crate::factory::Factory;
+use crate::span::{span_id, ItemRef, Span, Stage};
+use hmac::{Hmac, Mac};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use sha2::Sha256;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+
+/// The anti-loop marker every comment the daemon posts carries (snapshot
+/// §5): an issue comment with this text is the agent's own output.
+pub const DAEMON_MARKER: &str = "<!-- issue-agent:autonomous-run -->";
+
+/// The subscribed event types and their actions (snapshot §4). An event
+/// type not listed lets no action pass, so an unknown type is never a run.
+pub const SUBSCRIBED_ACTIONS: &[(&str, &[&str])] = &[
+    (
+        "issues",
+        &[
+            "opened",
+            "edited",
+            "reopened",
+            "assigned",
+            "labeled",
+            "closed",
+            "status_changed",
+        ],
+    ),
+    ("issue_comment", &["created", "edited"]),
+];
+
+/// The no-op actions (snapshot §6): logged and notified, no run.
+pub const NOTIFY_ONLY_ACTIONS: &[(&str, &[&str])] = &[("issues", &["closed", "status_changed"])];
+
+/// The delivery-id retention, in seconds (snapshot §2): 7 days.
+const DELIVERY_RETENTION: f64 = 7.0 * 24.0 * 3600.0;
+
+/// The hourly-cap window, in seconds (snapshot §8): 1 hour.
+const HOUR_WINDOW: f64 = 3600.0;
+
+/// Whether the event type's action is subscribed (snapshot §4).
+pub fn is_subscribed(event: &str, action: &str) -> bool {
+    SUBSCRIBED_ACTIONS
+        .iter()
+        .any(|(event_type, actions)| *event_type == event && actions.contains(&action))
+}
+
+/// Whether the event type's action is notify-only (snapshot §6).
+pub fn is_notify_only(event: &str, action: &str) -> bool {
+    NOTIFY_ONLY_ACTIONS
+        .iter()
+        .any(|(event_type, actions)| *event_type == event && actions.contains(&action))
+}
+
+// ---------------------------------------------------------------------------
+// SSE framing
+// ---------------------------------------------------------------------------
+
+/// One event of a `text/event-stream` chunk, as [`parse_sse`] framed it:
+/// the GitHub event type (`x-github-event`), the delivery GUID
+/// (`x-github-delivery`), the forwarded signature header when the relay
+/// passes one through, and the data payload — multi-line `data:` fields
+/// joined with `\n`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SseEvent {
+    /// The event type: `issues`, `issue_comment`, `ping`, …
+    pub event: String,
+    /// The delivery GUID; one event may be redelivered, and the dedupe
+    /// gate keys on this.
+    pub delivery: String,
+    /// The signature header (`sha256=<hex>`) when the relay forwards it.
+    pub signature: Option<String>,
+    /// The data payload, `data:` lines joined with `\n`.
+    pub data: String,
+}
+
+/// Frame the SSE chunk's lines as events (the issue's `parse_sse`).
+///
+/// `chunk_lines` are the lines of zero or more frames, cut by one or more
+/// blank lines; a final frame without a trailing blank still parses, so a
+/// caller may flush a frame at the end of a stream. `:` comment lines
+/// (the keepalives) are ignored; a `data:` field may span several lines,
+/// which join with `\n` in order; the optional `x-hub-signature-256` field
+/// covers relays that pass the signature header through as a field.
+/// Line-end `\r` is stripped here, so the caller need not.
+pub fn parse_sse<S: AsRef<str>>(chunk_lines: &[S]) -> Vec<SseEvent> {
+    let mut events = Vec::new();
+    let mut event = String::new();
+    let mut delivery = String::new();
+    let mut signature: Option<String> = None;
+    let mut data: Vec<String> = Vec::new();
+
+    fn flush(
+        event: &mut String,
+        delivery: &mut String,
+        signature: &mut Option<String>,
+        data: &mut Vec<String>,
+        events: &mut Vec<SseEvent>,
+    ) {
+        if event.is_empty() && delivery.is_empty() && signature.is_none() && data.is_empty() {
+            return;
+        }
+        events.push(SseEvent {
+            event: std::mem::take(event),
+            delivery: std::mem::take(delivery),
+            signature: signature.take(),
+            data: std::mem::take(data).join("\n"),
+        });
+    }
+
+    for line in chunk_lines {
+        let line = line.as_ref();
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            flush(
+                &mut event,
+                &mut delivery,
+                &mut signature,
+                &mut data,
+                &mut events,
+            );
+            continue;
+        }
+        // The keepalives start with `:` (snapshot §0) and are ignored.
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => event = value.to_string(),
+            "id" => delivery = value.to_string(),
+            "data" => data.push(value.to_string()),
+            "x-hub-signature-256" => signature = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    // A last frame without a trailing blank is still a frame.
+    flush(
+        &mut event,
+        &mut delivery,
+        &mut signature,
+        &mut data,
+        &mut events,
+    );
+    events
+}
+
+// ---------------------------------------------------------------------------
+// The webhook event
+// ---------------------------------------------------------------------------
+
+/// One webhook event, as the gates see it: the event type, the delivery,
+/// the signature header, and the parsed body. Built by
+/// [`WebhookEvent::parse`] from an [`SseEvent`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebhookEvent {
+    /// The event type: `issues`, `issue_comment`, …
+    pub event: String,
+    /// The delivery GUID (the dedupe key).
+    pub delivery: String,
+    /// The signature header, when the relay carries one.
+    pub signature: Option<String>,
+    /// The parsed webhook body, or `None` when the payload is not a JSON
+    /// object. Every accessor treats it leniently: a missing piece fails
+    /// its gate, fail-closed (snapshot §1's spirit).
+    pub body: Option<Value>,
+}
+
+impl WebhookEvent {
+    /// The webhook event behind an SSE event. A relay like smee.io
+    /// forwards the webhook as a parsed JSON envelope
+    /// `{"headers": {…}, "body": {…}}` — there the event type, delivery
+    /// and signature come from `headers["x-github-event"]`,
+    /// `headers["x-github-delivery"]` and `headers["x-hub-signature-256"]`
+    /// (falling back to the frame's own fields), and the body is the
+    /// envelope's `body`. Any other payload is the webhook body itself.
+    pub fn parse(sse: &SseEvent) -> WebhookEvent {
+        let data: Option<Value> = serde_json::from_str(&sse.data).ok();
+        let envelope = data.as_ref().and_then(|value| {
+            let headers = value.get("headers")?;
+            let body = value.get("body")?;
+            (headers.is_object() && value.as_object().is_some_and(|map| map.len() == 2))
+                .then_some((headers, body))
+        });
+        match envelope {
+            Some((headers, body)) => WebhookEvent {
+                event: headers
+                    .get("x-github-event")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&sse.event)
+                    .to_string(),
+                delivery: headers
+                    .get("x-github-delivery")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| sse.delivery.clone()),
+                signature: headers
+                    .get("x-hub-signature-256")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| sse.signature.clone()),
+                body: Some(body.clone()),
+            },
+            None => WebhookEvent {
+                event: sse.event.clone(),
+                delivery: sse.delivery.clone(),
+                signature: sse.signature.clone(),
+                body: data,
+            },
+        }
+    }
+
+    /// One dotted path into the body's object tree, or `None` anywhere.
+    fn pick(&self, path: &[&str]) -> Option<&Value> {
+        let mut value = self.body.as_ref()?;
+        for key in path {
+            value = value.get(*key)?;
+        }
+        Some(value)
+    }
+
+    /// `repository.full_name`, `owner/name`.
+    pub fn repo(&self) -> Option<&str> {
+        self.pick(&["repository", "full_name"])
+            .and_then(Value::as_str)
+    }
+
+    /// The webhook's action (`opened`, `created`, `labeled`, …).
+    pub fn action(&self) -> Option<&str> {
+        self.pick(&["action"]).and_then(Value::as_str)
+    }
+
+    /// `sender.login` (the gate-4 author).
+    pub fn login(&self) -> Option<&str> {
+        self.pick(&["sender", "login"]).and_then(Value::as_str)
+    }
+
+    /// The issue number of the event body, when present.
+    pub fn issue_number(&self) -> Option<u64> {
+        self.pick(&["issue", "number"]).and_then(Value::as_u64)
+    }
+
+    /// The work item the event is about: `owner/repo#issue`. `None` when
+    /// the payload lacks either half — the first gate fails it closed.
+    pub fn item(&self) -> Option<ItemRef> {
+        let repo = self.repo()?;
+        let issue = self.issue_number()?;
+        ItemRef::parse(&format!("{repo}#{issue}")).ok()
+    }
+
+    /// The comment body of an `issue_comment` event (the marker gate
+    /// reads it; snapshot §5).
+    pub fn comment_body(&self) -> Option<&str> {
+        self.pick(&["comment", "body"]).and_then(Value::as_str)
+    }
+}
+
+/// The relay configuration of a `local.toml` text (issue #40): the
+/// `[intake]` table's `relay_url` and `hook_secret`, read where the
+/// watcher's `health_urls` table is read. Unknown tables and keys are
+/// ignored; a missing table, a missing key, or an empty value — a
+/// signature against an empty secret verifies nothing — is no intake,
+/// and the caller refuses to run with neither configured.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntakeConfig {
+    /// The smee.io relay URL of the GitHub webhook.
+    pub relay_url: String,
+    /// The webhook secret, held only here and passed on as a parameter.
+    pub hook_secret: String,
+}
+
+/// [`IntakeConfig`] out of a `local.toml` text; `None` when the file is
+/// broken, the table missing, or either value empty.
+pub fn intake_config(text: &str) -> Option<IntakeConfig> {
+    #[derive(Debug, Default, Deserialize)]
+    struct LocalIntake {
+        /// Only the `[intake]` table of the file matters here.
+        #[serde(default)]
+        intake: IntakeTable,
+    }
+    #[derive(Debug, Default, Deserialize)]
+    struct IntakeTable {
+        #[serde(default)]
+        relay_url: String,
+        #[serde(default)]
+        hook_secret: String,
+    }
+    let table = toml::from_str::<LocalIntake>(text).ok()?.intake;
+    let config = IntakeConfig {
+        relay_url: table.relay_url.trim().to_string(),
+        hook_secret: table.hook_secret.trim().to_string(),
+    };
+    if config.relay_url.is_empty() || config.hook_secret.is_empty() {
+        return None;
+    }
+    Some(config)
+}
+
+// ---------------------------------------------------------------------------
+// Signature verification
+// ---------------------------------------------------------------------------
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Verify a `sha256=<hex>` signature header over the exact `body` bytes
+/// with `secret` (the issue's `verified` primitive; RFC 4231's vectors fit
+/// it directly). The comparison is constant time (via `hmac`'s
+/// `verify_slice`). Missing `sha256=` prefix, wrong length, or non-hex
+/// characters are all malformed: rejected, fail-closed.
+pub fn verify_signature(secret: &str, body: &[u8], header: &str) -> bool {
+    let Some(hex) = header.strip_prefix("sha256=") else {
+        return false;
+    };
+    let Some(digest) = hex_digest(hex) else {
+        return false;
+    };
+    let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
+        Ok(mac) => mac,
+        // A zero-length HMAC key is (practically) impossible; fail closed.
+        Err(_) => return false,
+    };
+    mac.update(body);
+    mac.verify_slice(&digest).is_ok()
+}
+
+/// Verify a signature over a *relayed* event. The relay re-serialises the
+/// webhook body, so the original bytes are gone (snapshot §1): first the
+/// raw `data` bytes, then the body's four canonical serialisations —
+/// compact, with and without sorted keys, with and without ASCII
+/// escaping — exactly the four `json.dumps(body, separators=(",", ":"))`
+/// shapeshifts the Python accepts.
+pub fn verify_signature_relayed(
+    secret: &str,
+    data: &str,
+    body: Option<&Value>,
+    header: &str,
+) -> bool {
+    if verify_signature(secret, data.as_bytes(), header) {
+        return true;
+    }
+    let Some(body) = body else {
+        return false;
+    };
+    let forms = [
+        canonical(body, false, false),
+        canonical(body, true, false),
+        canonical(body, false, true),
+        canonical(body, true, true),
+    ];
+    forms
+        .iter()
+        .any(|form| verify_signature(secret, form.as_bytes(), header))
+}
+
+/// Decode an even-length hex string (any case) to bytes; `None` on any
+/// other shape or character.
+fn hex_digest(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let hi = (pair[0] as char).to_digit(16)? as u8;
+        let lo = (pair[1] as char).to_digit(16)? as u8;
+        bytes.push((hi << 4) | lo);
+    }
+    Some(bytes)
+}
+
+/// The compact JSON of `value`: no spaces, keys in insertion order
+/// (`sorted: false`) or ascending order (`sorted: true`), strings left as
+/// UTF-8 (`ascii: false`) or ASCII-escaped (`ascii: true`) — the
+/// canonical serialisations the relay's signature may have been computed
+/// over (snapshot §1).
+fn canonical(value: &Value, sorted: bool, ascii: bool) -> String {
+    let mut out = String::new();
+    write_value(&mut out, value, sorted, ascii);
+    out
+}
+
+fn write_value(out: &mut String, value: &Value, sorted: bool, ascii: bool) {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(number) => out.push_str(&number.to_string()),
+        Value::String(text) => write_string(out, text, ascii),
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_value(out, item, sorted, ascii);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            if sorted {
+                // Python's `sort_keys` orders by Unicode code point, which
+                // is the byte order UTF-8 gives — `str`'s own `Ord`.
+                entries.sort_by(|first, second| first.0.cmp(second.0));
+            }
+            for (i, (key, value)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_string(out, key, ascii);
+                out.push(':');
+                write_value(out, value, sorted, ascii);
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// One JSON string, compact: the short escapes, lowercase `\u00xx` for
+/// control characters, and (with `ascii`) lowercase `\uXXXX` — with
+/// surrogate pairs above the basic plane — for every non-ASCII character.
+fn write_string(out: &mut String, text: &str, ascii: bool) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c if (c as u32) < 0x7f => out.push(c),
+            c if !ascii => out.push(c),
+            c => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    out.push_str(&format!("\\u{code:04x}"));
+                } else {
+                    let code = code - 0x1_0000;
+                    let high = 0xd800 + (code >> 10);
+                    let low = 0xdc00 + (code & 0x3ff);
+                    out.push_str(&format!("\\u{high:04x}\\u{low:04x}"));
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+// ---------------------------------------------------------------------------
+// State and the gate pipeline
+// ---------------------------------------------------------------------------
+
+/// One admitted run, waiting in the queue for the runner (snapshot §9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IntakeJob {
+    /// `owner/repo#issue`, the work item the run is about.
+    pub item: ItemRef,
+    /// The event type that triggered it (`issues`, `issue_comment`).
+    pub event: String,
+    /// The subscribed action (`opened`, `created`, …).
+    pub action: String,
+    /// The delivery GUID; the run's audit trail back to the event.
+    pub delivery: String,
+    /// The enqueue epoch — from `now` (the cooldown's key, snapshot §7).
+    pub queued_epoch: f64,
+}
+
+/// Why a gate skipped the event. Variants in gate order; `as_str` gives
+/// the span-attribute name. The full-queue case skips here under the
+/// `Admit` umbrella and lands in the trace as its own `queue_full_drop`
+/// span kind (snapshot §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The repo is not a factory target, or the payload names no work
+    /// item and cannot name one fail-closed.
+    RepoNotWatched,
+    /// The event type's action is not subscribed (snapshot §4).
+    ActionNotSubscribed,
+    /// The delivery GUID was seen before (snapshot §2).
+    DuplicateDelivery,
+    /// The sender is outside `trusted_authors` (ADR-0001 D12: only those
+    /// may start or steer work).
+    UntrustedAuthor,
+    /// The comment carries the daemon's own marker (snapshot §5).
+    AgentSelfComment,
+    /// The item's cooldown window is still open (snapshot §7).
+    Cooldown,
+    /// The hourly cap is reached (snapshot §8).
+    HourlyCap,
+    /// The queue is at capacity; the new job is dropped (snapshot §9).
+    QueueFull,
+    /// The webhook signature did not verify (snapshot §1): the
+    /// transport gate's verdict, fail-closed on a missing header too.
+    /// `admit` never returns it — the runner verifies before it admits.
+    BadSignature,
+}
+
+impl SkipReason {
+    /// The span attribute spelling: `repo_not_watched`,
+    /// `action_not_subscribed`, `duplicate_delivery`, `untrusted_author`,
+    /// `agent_self_comment`, `cooldown`, `hourly_cap`, `queue_full`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SkipReason::RepoNotWatched => "repo_not_watched",
+            SkipReason::ActionNotSubscribed => "action_not_subscribed",
+            SkipReason::DuplicateDelivery => "duplicate_delivery",
+            SkipReason::UntrustedAuthor => "untrusted_author",
+            SkipReason::AgentSelfComment => "agent_self_comment",
+            SkipReason::Cooldown => "cooldown",
+            SkipReason::HourlyCap => "hourly_cap",
+            SkipReason::QueueFull => "queue_full",
+            SkipReason::BadSignature => "bad_signature",
+        }
+    }
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What [`admit`] decided for one event.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Admit {
+    /// All gates passed; the run is queued (and spanned as `queued`).
+    Queue(IntakeJob),
+    /// One gate skipped the event, reason named.
+    Skip(SkipReason),
+    /// A no-op action (snapshot §6): logged and notified, no run.
+    NotifyOnly,
+}
+
+/// The intake state (the ledger of the Python daemon, in memory): the
+/// delivery first-sight times, the per-item last-enqueue times, the
+/// windowed run timestamps, and the FIFO queue.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct IntakeState {
+    /// Delivery GUID → epoch of first sight (snapshot §2); 7-day
+    /// retention, pruned on every event seen.
+    pub deliveries: HashMap<String, f64>,
+    /// Work item → epoch of the last enqueue (snapshot §7).
+    pub last_run_by_item: HashMap<ItemRef, f64>,
+    /// The enqueue epochs, windowed to the last hour (snapshot §8).
+    pub run_timestamps: Vec<f64>,
+    /// The FIFO queue of admitted jobs (snapshot §9).
+    pub queue: VecDeque<IntakeJob>,
+}
+
+impl IntakeState {
+    /// Record a delivery's first sight (snapshot §2: the dedupe gate
+    /// counts events that passed it, whichever verdict followed). The
+    /// first sight wins a redelivery, and the 7-day retention prunes.
+    pub fn record_seen(&mut self, delivery: &str, now: f64) {
+        self.deliveries.entry(delivery.to_string()).or_insert(now);
+        self.prune_deliveries(now);
+    }
+
+    /// Record a queued run: the delivery seen, the item's last enqueu,
+    /// the run timestamp (windowed), and the job at the queue's tail.
+    pub fn record_queued(&mut self, job: IntakeJob, now: f64) {
+        self.record_seen(&job.delivery, now);
+        self.last_run_by_item.insert(job.item.clone(), now);
+        self.run_timestamps.push(now);
+        self.run_timestamps
+            .retain(|ts| *ts >= now - HOUR_WINDOW && *ts <= now);
+        self.queue.push_back(job);
+    }
+
+    /// How many enqueues fall inside the window `[now - 3600, now]`
+    /// (snapshot §8; all repos together). Timestamps after `now` are
+    /// clock skew and count toward neither edge of the window.
+    pub fn runs_in_last_hour(&self, now: f64) -> usize {
+        self.run_timestamps
+            .iter()
+            .filter(|ts| *ts >= &(now - HOUR_WINDOW) && *ts <= &now)
+            .count()
+    }
+
+    /// Seconds the item's cooldown still holds, or `None` when it has
+    /// passed (no entry, or the window over). Reads only.
+    pub fn cooldown_remaining(
+        &self,
+        item: &ItemRef,
+        now: f64,
+        cooldown_seconds: u64,
+    ) -> Option<f64> {
+        let last = self.last_run_by_item.get(item)?;
+        let remaining = cooldown_seconds as f64 - (now - last);
+        (remaining > 0.0).then_some(remaining)
+    }
+
+    /// Drop deliveries first seen longer than 7 days ago (snapshot §2).
+    pub fn prune_deliveries(&mut self, now: f64) {
+        let cutoff = now - DELIVERY_RETENTION;
+        self.deliveries.retain(|_, seen| *seen >= cutoff);
+    }
+}
+
+/// The gate pipeline (the issue's `admit`): apply the nine gates in order
+/// and return the verdict. Reads only — recording is the caller's, through
+/// [`IntakeState::record_queued`] and [`IntakeState::record_seen`]:
+///
+/// 1. the repo is a factory target and the payload names a work item,
+/// 2. the action is subscribed,
+/// 3. the delivery id was not seen before,
+/// 4. the sender is in `trusted_authors`,
+/// 5. an issue comment does not carry the daemon marker,
+/// 6. the action is not notify-only,
+/// 7. the per-item cooldown has passed,
+/// 8. the hourly cap is not reached,
+/// 9. the queue is not full.
+pub fn admit(event: &WebhookEvent, state: &IntakeState, factory: &Factory, now: f64) -> Admit {
+    // 1. Repo target and work item, fail-closed together: a payload that
+    //    names no item is indistinguishable from an unwatched one.
+    let item = match (event.repo(), event.item()) {
+        (Some(repo), Some(item)) if factory.target(repo).is_some() => item,
+        _ => return Admit::Skip(SkipReason::RepoNotWatched),
+    };
+
+    // 2. Subscribed action.
+    let action = match event
+        .action()
+        .filter(|action| is_subscribed(&event.event, action))
+    {
+        Some(action) => action.to_string(),
+        None => return Admit::Skip(SkipReason::ActionNotSubscribed),
+    };
+
+    // 3. Delivery dedupe.
+    if state.deliveries.contains_key(&event.delivery) {
+        return Admit::Skip(SkipReason::DuplicateDelivery);
+    }
+
+    // 4. Trusted author (ADR-0001 D12).
+    if !event.login().is_some_and(|login| {
+        factory
+            .trusted_authors
+            .iter()
+            .any(|trusted| trusted == login)
+    }) {
+        return Admit::Skip(SkipReason::UntrustedAuthor);
+    }
+
+    // 5. Anti-loop marker (snapshot §5).
+    if event.event == "issue_comment"
+        && event
+            .comment_body()
+            .is_some_and(|body| body.contains(DAEMON_MARKER))
+    {
+        return Admit::Skip(SkipReason::AgentSelfComment);
+    }
+
+    // 6. No-op actions: notified, no run (snapshot §6).
+    if is_notify_only(&event.event, &action) {
+        return Admit::NotifyOnly;
+    }
+
+    // 7. Per-item cooldown (snapshot §7): the window since the last
+    //    enqueue, not since the run finished.
+    let cooldown = factory.budgets.cooldown_seconds as f64;
+    if state
+        .last_run_by_item
+        .get(&item)
+        .is_some_and(|last| now - last < cooldown)
+    {
+        return Admit::Skip(SkipReason::Cooldown);
+    }
+
+    // 8. Hourly cap (snapshot §8), all repos together.
+    if state.runs_in_last_hour(now) as u64 >= factory.budgets.runs_per_hour {
+        return Admit::Skip(SkipReason::HourlyCap);
+    }
+
+    // 9. Queue capacity (snapshot §9): full, the new job drops.
+    if state.queue.len() as u64 >= factory.budgets.max_pending {
+        return Admit::Skip(SkipReason::QueueFull);
+    }
+
+    Admit::Queue(IntakeJob {
+        item,
+        event: event.event.clone(),
+        action,
+        delivery: event.delivery.clone(),
+        queued_epoch: now,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Spans
+// ---------------------------------------------------------------------------
+
+/// One intake span. `item` rides for the event-level kinds; the stream
+/// kinds (`stream_open`, `stream_error`, `stream_recovered`) belong to no
+/// item and land in the fleet file (ADR-0001 D4). The `ts` (RFC 3339 UTC)
+/// and factory version are the caller's — the core takes no clock.
+#[allow(clippy::too_many_arguments)]
+fn intake_span(
+    raw: String,
+    ts: &str,
+    item: Option<ItemRef>,
+    kind: &str,
+    attrs: Map<String, Value>,
+    factory: &str,
+) -> Span {
+    Span::new(
+        span_id("spiral", &raw),
+        ts.to_string(),
+        item,
+        None,
+        Stage::Intake,
+        kind,
+        "spiral",
+        factory,
+        attrs,
+    )
+}
+
+/// The facts every event-level span carries: event, action, delivery.
+fn event_attrs(event: &WebhookEvent) -> Map<String, Value> {
+    json!({
+        "event": event.event,
+        "action": event.action(),
+        "delivery": event.delivery,
+    })
+    .as_object()
+    .expect("an object literal")
+    .clone()
+}
+
+/// `event_seen`: the event passed the transport's gates and is of a
+/// watched item — one per admitted-or-judged event, before the verdict.
+pub fn event_seen_span(event: &WebhookEvent, ts: &str, factory: &str) -> Span {
+    let raw = format!(
+        "event_seen|{}|{}|{}",
+        event.delivery,
+        event.event,
+        event
+            .item()
+            .map(|item| item.to_string())
+            .unwrap_or_default()
+    );
+    intake_span(
+        raw,
+        ts,
+        event.item(),
+        "event_seen",
+        event_attrs(event),
+        factory,
+    )
+}
+
+/// `queued`: the run is enqueued (the cooldown's clock starts here).
+pub fn queued_span(job: &IntakeJob, ts: &str, factory: &str) -> Span {
+    let mut attrs = event_attrs_event(&job.event, &job.action, &job.delivery);
+    attrs.insert("queued_epoch".into(), json!(job.queued_epoch));
+    intake_span(
+        format!("queued|{}", job.delivery),
+        ts,
+        Some(job.item.clone()),
+        "queued",
+        attrs,
+        factory,
+    )
+}
+
+/// `skipped`: one gate said no, `reason` named; `remaining_s` rides only
+/// for a cooldown skip (snapshot §7). An event the early gates reject
+/// (signature, repo) carries no item and lands in the fleet file.
+pub fn skipped_span(
+    event: &WebhookEvent,
+    reason: SkipReason,
+    remaining_s: Option<f64>,
+    ts: &str,
+    factory: &str,
+) -> Span {
+    let mut attrs = event_attrs(event);
+    attrs.insert("reason".into(), json!(reason.as_str()));
+    if let Some(remaining) = remaining_s {
+        attrs.insert("remaining_s".into(), json!(remaining));
+    }
+    intake_span(
+        format!("skipped|{}|{}", event.delivery, reason.as_str()),
+        ts,
+        event.item(),
+        "skipped",
+        attrs,
+        factory,
+    )
+}
+
+/// `notify_only`: a no-op action (snapshot §6) — logged and notified.
+pub fn notify_only_span(event: &WebhookEvent, ts: &str, factory: &str) -> Span {
+    intake_span(
+        format!("notify_only|{}", event.delivery),
+        ts,
+        event.item(),
+        "notify_only",
+        event_attrs(event),
+        factory,
+    )
+}
+
+/// `queue_full_drop`: the run passed every gate but the queue is at
+/// capacity, so the new job drops (snapshot §9). Its own kind: the
+/// admission worked, the capacity did not.
+pub fn queue_full_drop_span(event: &WebhookEvent, ts: &str, factory: &str) -> Span {
+    intake_span(
+        format!("queue_full_drop|{}", event.delivery),
+        ts,
+        event.item(),
+        "queue_full_drop",
+        event_attrs(event),
+        factory,
+    )
+}
+
+/// `stream_open`: the relay stream opened (a fleet-level span, no item).
+pub fn stream_open_span(ts: &str, factory: &str) -> Span {
+    intake_span(
+        format!("stream_open|{ts}"),
+        ts,
+        None,
+        "stream_open",
+        Map::new(),
+        factory,
+    )
+}
+
+/// `stream_error`: the stream broke. `error` is a safe class (an exit
+/// code, an error kind) — never the relay URL or the secret.
+pub fn stream_error_span(error: &str, ts: &str, factory: &str) -> Span {
+    let mut attrs = Map::new();
+    attrs.insert("error".into(), json!(error));
+    intake_span(
+        format!("stream_error|{ts}|{error}"),
+        ts,
+        None,
+        "stream_error",
+        attrs,
+        factory,
+    )
+}
+
+/// `stream_recovered`: after a stream error and the reopen, the gap it
+/// took, in seconds (the issue's acceptance item). Fleet-level.
+pub fn stream_recovered_span(gap_s: f64, ts: &str, factory: &str) -> Span {
+    let mut attrs = Map::new();
+    attrs.insert("gap_s".into(), json!(gap_s));
+    intake_span(
+        format!("stream_recovered|{ts}"),
+        ts,
+        None,
+        "stream_recovered",
+        attrs,
+        factory,
+    )
+}
+
+/// The event facts for a span keyed by an [`IntakeJob`] (whose `event`
+/// and `action` are already plain strings).
+fn event_attrs_event(event: &str, action: &str, delivery: &str) -> Map<String, Value> {
+    json!({
+        "event": event,
+        "action": action,
+        "delivery": delivery,
+    })
+    .as_object()
+    .expect("an object literal")
+    .clone()
+}

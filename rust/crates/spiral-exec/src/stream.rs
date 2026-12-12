@@ -1,0 +1,310 @@
+//! spiral_exec::stream — the relay connection of the intake (ADR-0001
+//! D1, issue #40). Like every external effect in this crate, it sits
+//! behind traits: [`EventSource`] yields the relay's lines, [`SseOpener`]
+//! opens one connection, and the tests' fakes script both — no process
+//! is spawned, no URL is reached (ADR-0001 D2). The shipped
+//! [`CurlEventSource`] runs `curl -sS -N -H "Accept: text/event-stream"
+//! <url>` and reads its stdout.
+//!
+//! The relay URL lives only in the opener's configuration and is never
+//! part of a span or a log line (issue #40) — an [`EventSource`]'s error
+//! is a safe class, an exit code or an error kind.
+//!
+//! The reconnect backoff is a pure function here; the caller decides
+//! what sleeping on the number means, so no test waits a real second.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::rc::Rc;
+
+/// The reconnect backoff of the relay connection (issue #40): one
+/// second after the first break, doubling from there (`1, 2, 4, 8, 16,
+/// 32`), capped at 60 seconds and staying there. Pure: `attempt` counts
+/// the failed (re)connects, resets to 0 on a success.
+pub fn reconnect_backoff_s(attempt: u64) -> u64 {
+    match attempt {
+        0 => 1,
+        a if a >= 6 => 60,
+        a => 1 << a,
+    }
+}
+
+/// One connected event stream (issue #40): [`next_line`](Self::next_line)
+/// yields the stream's lines one by one; `None` means the stream broke
+/// or closed and the runner backs off and reopens. The runner drives
+/// reconnects, so a broken source is not reused.
+pub trait EventSource {
+    /// The next line of the event stream, `None` at the end.
+    fn next_line(&mut self) -> Option<String>;
+
+    /// A safe error class for the stream that just ended — an exit
+    /// code, an error kind. Never the URL, never the secret.
+    fn last_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// Opens one fresh [`EventSource`] (issue #40): the shipped
+/// [`CurlEventSourceFactory`] runs `curl`; the tests'
+/// [`FakeEventSourceFactory`] hands out scripted fakes. `None` means
+/// even the open failed.
+pub trait SseOpener {
+    type Source: EventSource;
+
+    /// One connection attempt, or `None` when it cannot start.
+    fn open(&self) -> Option<Self::Source>;
+
+    /// A safe error class for the open that just failed.
+    fn open_error(&self) -> Option<String> {
+        None
+    }
+}
+
+/// The shipped [`SseOpener`]: `curl -sS -N -H "Accept: text/event-stream"
+/// <url>` per connection (issue #40). `-N` disables curl's own
+/// buffering, so lines arrive as the relay sends them. The URL is held
+/// here and printed nowhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurlEventSourceFactory {
+    /// The relay URL, from `$SPIRAL_HOME`/`local.toml` at the edge.
+    url: String,
+}
+
+impl CurlEventSourceFactory {
+    /// The shipped opener for `url`.
+    pub fn new(url: &str) -> Self {
+        CurlEventSourceFactory {
+            url: url.to_string(),
+        }
+    }
+}
+
+impl SseOpener for CurlEventSourceFactory {
+    type Source = CurlEventSource;
+
+    fn open(&self) -> Option<CurlEventSource> {
+        CurlEventSource::spawn(&self.url)
+    }
+}
+
+/// The shipped [`EventSource`]: one live `curl` child, its stdout read
+/// line by line. The child is killed and reaped when the source drops;
+/// a stream's end records the child's exit code as the last error
+/// (`curl_exit_<code>`), or `read_failed` for a stdout error. Nothing
+/// else is captured (issue #40: no URL, no secret in any span).
+#[derive(Debug)]
+pub struct CurlEventSource {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    last_error: Option<String>,
+}
+
+impl CurlEventSource {
+    /// Spawn one `curl` against `url`; `None` when the process cannot
+    /// start.
+    pub fn spawn(url: &str) -> Option<CurlEventSource> {
+        let mut child = Command::new("curl")
+            .arg("-sS")
+            .arg("-N")
+            .arg("-H")
+            .arg("Accept: text/event-stream")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        Some(CurlEventSource {
+            child,
+            reader: BufReader::new(stdout),
+            last_error: None,
+        })
+    }
+}
+
+impl EventSource for CurlEventSource {
+    fn next_line(&mut self) -> Option<String> {
+        let mut line = String::new();
+        match self.reader.read_line(&mut line) {
+            Ok(0) => {
+                // EOF: the stream closed. The exit code is the safe
+                // class (7 connect refused, 28 timeout, …); no code is
+                // "unknown_curl_end".
+                let code = self
+                    .child
+                    .wait()
+                    .ok()
+                    .and_then(|status| status.code())
+                    .unwrap_or(-1);
+                self.last_error = Some(format!("curl_exit_{code}"));
+                None
+            }
+            Ok(_) => Some(line),
+            Err(_) => {
+                self.last_error = Some("read_failed".into());
+                None
+            }
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.clone()
+    }
+}
+
+impl Drop for CurlEventSource {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The tests' [`EventSource`]: a scripted line list, one call per line,
+/// then `None`. `last_error` is whatever the script says the break was.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FakeEventSource {
+    lines: VecDeque<String>,
+    error: Option<String>,
+}
+
+impl FakeEventSource {
+    /// A fake that yields `lines` in order.
+    pub fn new<I, L>(lines: I) -> Self
+    where
+        I: IntoIterator<Item = L>,
+        L: Into<String>,
+    {
+        FakeEventSource {
+            lines: lines.into_iter().map(Into::into).collect(),
+            error: None,
+        }
+    }
+
+    /// A fake that yields `lines` and then ends with `error` as its
+    /// last-error class.
+    pub fn new_broken<I, L>(lines: I, error: &str) -> Self
+    where
+        I: IntoIterator<Item = L>,
+        L: Into<String>,
+    {
+        FakeEventSource {
+            lines: lines.into_iter().map(Into::into).collect(),
+            error: Some(error.to_string()),
+        }
+    }
+}
+
+impl EventSource for FakeEventSource {
+    fn next_line(&mut self) -> Option<String> {
+        self.lines.pop_front()
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.error.clone()
+    }
+}
+
+/// The tests' [`SseOpener`]: a script of open attempts, `Some(fake)` or
+/// `None` per call, marking itself exhausted when the script runs out —
+/// the intake runner's stop hook watches that flag, so a test's stream
+/// loop ends instead of retrying forever.
+#[derive(Debug, Clone, Default)]
+pub struct FakeEventSourceFactory {
+    script: Rc<Script>,
+}
+
+/// The shared, observable script of an opener.
+#[derive(Debug, Default)]
+struct Script {
+    sources: std::cell::RefCell<VecDeque<Option<FakeEventSource>>>,
+    exhausted: Cell<bool>,
+}
+
+impl FakeEventSourceFactory {
+    /// An opener whose attempts are handed out in script order; empty
+    /// scripts open nothing.
+    pub fn new<I, S>(script: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Option<FakeEventSource>>,
+    {
+        FakeEventSourceFactory {
+            script: Rc::new(Script {
+                sources: RefCell::new(script.into_iter().map(Into::into).collect()),
+                exhausted: Cell::new(false),
+            }),
+        }
+    }
+
+    /// Whether the script has run out — a test's stop hook ends the
+    /// stream loop here.
+    pub fn is_exhausted(&self) -> bool {
+        self.script.exhausted.get()
+    }
+}
+
+impl SseOpener for FakeEventSourceFactory {
+    type Source = FakeEventSource;
+
+    fn open(&self) -> Option<FakeEventSource> {
+        match self.script.sources.borrow_mut().pop_front() {
+            Some(scripted) => scripted,
+            None => {
+                self.script.exhausted.set(true);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_backoff_doubles_to_sixty() {
+        let expected = [1, 2, 4, 8, 16, 32, 60, 60, 60];
+        for (attempt, seconds) in expected.iter().enumerate() {
+            assert_eq!(reconnect_backoff_s(attempt as u64), *seconds);
+        }
+    }
+
+    #[test]
+    fn the_fake_yields_its_script_then_ends() {
+        let mut source = FakeEventSource::new(["line-one", "line-two"]);
+        assert_eq!(source.next_line().as_deref(), Some("line-one"));
+        assert_eq!(source.next_line().as_deref(), Some("line-two"));
+        assert_eq!(source.next_line(), None);
+        assert_eq!(source.last_error(), None);
+
+        let mut broken = FakeEventSource::new_broken(Vec::<String>::new(), "curl_exit_7");
+        assert_eq!(broken.next_line(), None);
+        assert_eq!(broken.last_error().as_deref(), Some("curl_exit_7"));
+    }
+
+    #[test]
+    fn the_fake_opener_hands_out_its_script_and_marks_exhaustion() {
+        let opener = FakeEventSourceFactory::new([
+            Some(FakeEventSource::new(["a"])),
+            None, // a scripted failed-open attempt, not exhaustion
+            Some(FakeEventSource::new(["b"])),
+        ]);
+        let first = opener.open();
+        assert!(first.is_some());
+        assert!(!opener.is_exhausted());
+        // The scripted failed attempt: None, but the script lives on.
+        assert_eq!(opener.open(), None);
+        assert!(!opener.is_exhausted());
+        assert!(opener.open().is_some());
+        assert!(!opener.is_exhausted());
+        // Past the script's end: open fails and exhaustion is marked,
+        // permanently.
+        assert_eq!(opener.open(), None);
+        assert!(opener.is_exhausted());
+        assert_eq!(opener.open(), None);
+        assert!(opener.is_exhausted());
+    }
+}
