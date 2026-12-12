@@ -43,9 +43,9 @@ fn full_score_when_every_applied_gate_passes() {
     f.released = Some("v1".into());
     f.ci_green_on_released_tree = Some(true);
     let v = classify10(&f);
-    // cd = false, no probe: the maximum scales to 8 (merged, released, CI).
-    assert_eq!(v.max, 8);
-    assert_eq!(v.score, 8);
+    // cd = false and no probe: three gates applied → max 6, all pass.
+    assert_eq!(v.max, 6);
+    assert_eq!(v.score, 6);
     assert!(v.gaps.is_empty());
 }
 
@@ -58,7 +58,7 @@ fn not_merged_is_the_worst_gap() {
     f.ci_green_on_released_tree = None;
     let v = classify10(&f);
     assert_eq!(v.score, 0);
-    assert_eq!(v.max, 6); // merged, released, CI — CI folds into D2 w/o merge
+    assert_eq!(v.max, 4); // merged + released gates; ci folds away (no merge)
     assert!(v
         .gaps
         .iter()
@@ -104,7 +104,8 @@ fn a_cd_true_target_defaults_deployed_to_unobserved() {
         f.probe_ok,
     );
     assert!(v.gaps.iter().any(|g| g.gate == DeliveryGate::Deployed));
-    assert_eq!(v.max, 10);
+    assert_eq!(v.max, 8); // merged + released + ci + deployed(unobserved)
+    assert_eq!(v.score, 6);
 }
 
 #[test]
@@ -136,8 +137,8 @@ fn a_failed_runtime_probe_costs_two_points() {
         f.ci_green_on_released_tree,
         f.probe_ok,
     );
-    assert_eq!(v.max, 10);
-    assert_eq!(v.score, 8);
+    assert_eq!(v.max, 8); // merged + released + ci + probe
+    assert_eq!(v.score, 6); // the failed probe costs 2
     assert!(v
         .gaps
         .iter()
@@ -153,7 +154,7 @@ fn the_spans_carry_the_score_and_the_gap_names() {
     let v = classify10(&f);
     let verified = delivery_verified_span(ts, "unversioned", &v.repo, v.issue, v.score, v.max);
     assert_eq!(verified.kind, "delivery_verified");
-    assert_eq!(verified.attrs.get("dqs").and_then(|x| x.as_u64()), Some(8));
+    assert_eq!(verified.attrs.get("dqs").and_then(|x| x.as_u64()), Some(6));
     let mut f2 = fact();
     f2.released = None;
     let v2 = classify10(&f2);
