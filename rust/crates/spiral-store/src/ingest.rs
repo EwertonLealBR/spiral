@@ -322,7 +322,7 @@ fn write_cursors(path: &Path, offsets: &Map<String, Value>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+
     use std::path::PathBuf;
 
     /// A v1 cursor (no schema, stale offsets) must not block the bump on
