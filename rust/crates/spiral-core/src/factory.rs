@@ -67,13 +67,33 @@ pub struct Promotion {
 }
 
 /// The `[budgets]` table of `factory.toml` (ADR-0001 D9): the spend limits
-/// that may not exceed their `invariants.toml` ceilings (D11).
+/// that may not exceed their `invariants.toml` ceilings (D11). The two
+/// intake keys (issue #40, ADR-0001 D1) are rate knobs, not spend, so they
+/// carry defaults instead of ceilings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Budgets {
     pub retries_per_item: u64,
     pub run_minutes: u64,
     pub runs_per_hour: u64,
+    /// The per-item minutes a re-trigger waits before it may enqueue
+    /// again (issue #40; default 420, the daemon's effective value).
+    #[serde(default = "default_cooldown_seconds")]
+    pub cooldown_seconds: u64,
+    /// The intake queue capacity: at this many pending jobs a new one is
+    /// dropped (`queue_full_drop`, issue #40; default 12).
+    #[serde(default = "default_max_pending")]
+    pub max_pending: u64,
+}
+
+/// The default of the optional `[budgets]` `cooldown_seconds` (issue #40).
+fn default_cooldown_seconds() -> u64 {
+    420
+}
+
+/// The default of the optional `[budgets]` `max_pending` (issue #40).
+fn default_max_pending() -> u64 {
+    12
 }
 
 /// The `[models]` table of `factory.toml`: the model chain, first usable
