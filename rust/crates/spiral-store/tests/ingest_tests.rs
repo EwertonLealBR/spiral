@@ -287,13 +287,7 @@ fn the_cursor_file_records_one_offset_per_file() {
         fs::read_to_string(home.path.join("cursors").join("daemon.json")).expect("cursor file");
     let cursors: Value = serde_json::from_str(&text).expect("cursor JSON");
     let cursors = cursors.as_object().expect("cursor object");
-<<<<<<< ours
     assert_eq!(cursors.len(), 4, "three file cursors + the schema marker");
-=======
-    // The #90 cursor-schema bump persists the `schema` key in the file:
-    // four keys = the schema + three offsets.
-    assert_eq!(cursors.len(), 4);
->>>>>>> theirs
     assert_eq!(
         cursors.get("logs/daemon.jsonl.1").and_then(Value::as_u64),
         Some((RUN_STARTED_OLD.len() + 1) as u64)

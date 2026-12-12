@@ -32,8 +32,7 @@ pub fn delivery_gap_key(repo: &str, issue: u64, gap: &DeliveryGap) -> String {
 
 /// The idempotency marker body line of a gap issue.
 pub fn gap_issue_marker(key: &str) -> String {
-    format!("<!-- spiral:delivery-gap:'''{key}''' -->")
-        .replace("'''", "\"")
+    format!("<!-- spiral:delivery-gap:'''{key}''' -->").replace("'''", "\"")
 }
 
 /// The gap issue's title: repo, issue number, the gate.
@@ -50,26 +49,20 @@ pub fn gap_issue_title(verdict: &DeliveryVerdict, gap: &DeliveryGap) -> String {
 /// The gap issue's body: provenance, the DQS verdict, the recheck command.
 pub fn gap_issue_body(verdict: &DeliveryVerdict, gap: &DeliveryGap) -> String {
     let key = delivery_gap_key(&verdict.repo, verdict.issue, gap);
-    let gap_lines: Vec<String> = verdict
-        .gaps
-        .iter()
-        .map(|g| format!("- `{}` — {}", g.gate.as_str(), g.detail))
-        .collect();
+    let recheck = format!("gh api repos/{}/commits/master", verdict.repo);
     format!(
-        "{}\n\n**Delivery Quality Score:** {}/{} for {}#{}.\n\n**The failed gate:** {}\n\n**Recheck:** \
-         `{}` — the DQS sweep re-runs on \
-         any push; this issue closes when the sweep reports the gate green.\n\nThis issue is \
-         idempotent by the marker above: the sweep never re-opens it while \
-         it stays open.\n",
+        "{}\n\n**Delivery Quality Score:** {}/{} for {}#{}.\n\n**The failed gate:** \
+         {}\n\n**Recheck:** `{}` — the DQS sweep re-runs on the next push; this issue \
+         closes when the sweep reports the gate green.\n\nThis issue is idempotent by the \
+         marker above: the sweep never re-opens it while it stays open.\n",
         gap_issue_marker(&key),
         verdict.max,
         verdict.score,
         verdict.repo,
         verdict.issue,
         gap.detail,
-        format!("gh api repos/{}/commits/master", verdict.repo),
+        recheck
     )
-    .replace("{repo}", &verdict.repo)
 }
 
 /// One gap the edge should open (the key is not covered by an open gap
@@ -122,9 +115,10 @@ mod tests {
             score: 6,
             max: 10,
             gaps: vec![DeliveryGap {
-                gate: match gap {
-                    "deployed" => DeliveryGate::Deployed,
-                    _ => DeliveryGate::VerifiedAtShip,
+                gate: if gap.contains("deployed") {
+                    DeliveryGate::Deployed
+                } else {
+                    DeliveryGate::VerifiedAtShip
                 },
                 detail: gap.to_string(),
             }],
@@ -138,12 +132,13 @@ mod tests {
         assert_eq!(openings.len(), 1);
         let opening = &openings[0];
         assert_eq!(opening.label, "factory-improvement");
-        assert_eq!(
-            opening.key,
-            "masoudghanbarii/spiral#40/deployed"
-        );
-        assert!(opening.body.contains("spiral:delivery-gap:\"masoudghanbarii/spiral#40/deployed\""));
-        assert!(opening.title.starts_with("delivery-quality gap: masoudghanbarii/spiral#40/deployed"));
+        assert_eq!(opening.key, "masoudghanbarii/spiral#40/deployed");
+        assert!(opening
+            .body
+            .contains("spiral:delivery-gap:\"masoudghanbarii/spiral#40/deployed\""));
+        assert!(opening
+            .title
+            .starts_with("delivery-quality gap: masoudghanbarii/spiral#40/deployed"));
     }
 
     #[test]
@@ -169,9 +164,7 @@ mod tests {
         ];
         let openings = openings_due(&v, &std::collections::BTreeSet::new());
         assert_eq!(openings.len(), 2);
-        assert!(openings
-            .iter()
-            .any(|o| o.key.ends_with("/deployed")));
+        assert!(openings.iter().any(|o| o.key.ends_with("/deployed")));
         assert!(openings
             .iter()
             .any(|o| o.key.ends_with("/verified_at_ship")));
