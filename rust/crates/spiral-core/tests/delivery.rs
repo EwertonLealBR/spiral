@@ -176,3 +176,40 @@ fn the_spans_carry_the_score_and_the_gap_names() {
         .map(|g| !g.is_empty())
         .unwrap_or(false));
 }
+
+// ------------------------------------------------------------- #93 wiring
+
+#[test]
+fn delivery_rows_and_summary_fold_the_spans() {
+    use spiral_core::delivery::{delivery_quality_rows, delivery_quality_summary};
+    let ts = "2026-12-12T19:20:00Z";
+    let mut f = fact();
+    f.released = Some("v1".into());
+    f.ci_green_on_released_tree = Some(true);
+    let ok = classify10(&f);
+    let verified = delivery_verified_span(ts, "unversioned", &ok.repo, ok.issue, ok.score, ok.max);
+    let mut f2 = fact();
+    f2.released = None;
+    let gapped = classify10(&f2);
+    let gap = delivery_gap_span(
+        ts,
+        "unversioned",
+        &gapped.repo,
+        gapped.issue,
+        gapped.score,
+        gapped.max,
+        &gapped.gaps,
+    );
+    let spans = vec![verified, gap];
+    let rows = delivery_quality_rows(&spans);
+    assert_eq!(rows.len(), 2);
+    let row0 = &rows[0];
+    assert_eq!(row0["item"], "masoudghanbarii/spiral#40");
+    assert_eq!(row0["state"], "delivery_verified");
+    assert_eq!(row0["dqs"], 6);
+    let summary = delivery_quality_summary(&rows);
+    assert_eq!(summary["verified"], 1);
+    assert_eq!(summary["gapped"], 1);
+    assert_eq!(summary["issues"], 2);
+    assert!(summary["ratio"].is_number());
+}

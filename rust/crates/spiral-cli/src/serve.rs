@@ -10,6 +10,7 @@
 //! issue #56 removed once this server took over.
 
 use crate::metrics::metrics_payload;
+use serde_json::json;
 use serde_json::Value;
 use spiral_core::lifecycle;
 use spiral_core::scorecard::{scorecards, Outcome, Scorecard};
@@ -544,6 +545,24 @@ pub fn collect_payload(options: &Options) -> Value {
         );
     }
     enrich_run_log_stats(&mut payload, options);
+    // Issue #93: the delivery-quality rows (the verify-deliveries sweep's
+    // spans) surface here — one row per shipped issue, plus the fleet
+    // summary.
+    if let Ok(store) = TraceStore::open(spiral_home()) {
+        let mut spans = Vec::new();
+        if let Ok(items) = store.list_items() {
+            for item in items {
+                spans.extend(store.read_item(&item).spans);
+            }
+        }
+        let rows = spiral_core::delivery::delivery_quality_rows(&spans);
+        if let Some(o) = payload.as_object_mut() {
+            o.insert(
+                "delivery_quality".into(),
+                json!({"rows": rows, "summary": spiral_core::delivery::delivery_quality_summary(&rows)}),
+            );
+        }
+    }
     payload
 }
 

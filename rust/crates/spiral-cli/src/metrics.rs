@@ -106,6 +106,23 @@ pub fn metrics_payload(
             .collect();
         metrics.insert("by_factory".into(), Value::Array(entries));
     }
+    // Issue #93: the delivery-quality distribution from the sweep's spans.
+    let store = TraceStore::open(if home.is_empty() {
+        spiral_home()
+    } else {
+        std::path::PathBuf::from(home)
+    })
+    .map_err(|e| format!("trace store: {e}"))?;
+    let mut spans = Vec::new();
+    for item in store
+        .list_items()
+        .map_err(|e| format!("trace store listing: {e}"))?
+    {
+        spans.extend(store.read_item(&item).spans);
+    }
+    let rows = spiral_core::delivery::delivery_quality_rows(&spans);
+    let summary = spiral_core::delivery::delivery_quality_summary(&rows);
+    metrics.insert("delivery_quality".into(), summary);
     Ok(Value::Object(metrics))
 }
 
