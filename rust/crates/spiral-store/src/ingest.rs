@@ -42,6 +42,14 @@ use std::path::Path;
 /// The per-file ingest cursor file under `cursors/` (ADR-0001 F3).
 pub const CURSOR_FILE: &str = "daemon.json";
 
+/// Cursor schema (issue #90). v2 maps `notify_only … closed` log lines to
+/// `issue_closed` spans — spans the v1 pass could not produce. On a
+/// schema mismatch the offsets reset to 0 and the logs are re-read once:
+/// re-reading is duplicate-safe (span ids derive from the record bytes,
+/// and the v2 id for a closed line differs from the v1 id), so the bump
+/// costs one pass of `duplicates` and heals the store retroactively.
+pub const CURSOR_SCHEMA: u64 = 2;
+
 /// Relative daemon-dir paths, in read order (rotated file first).
 const LOG_ROTATED: &str = "logs/daemon.jsonl.1";
 const LOG_LIVE: &str = "logs/daemon.jsonl";
@@ -72,12 +80,16 @@ pub fn ingest_daemon(
 ) -> io::Result<IngestReport> {
     let mut report = IngestReport::default();
     let cursors = load_cursors(&cursor_path(store));
+    // Schema bump: a stored schema below CURSOR_SCHEMA re-reads both logs
+    // from 0 once (duplicate-safe; see CURSOR_SCHEMA). Writes stamp the
+    // new schema so the bump is one-shot.
+    let bump = cursor_of(&cursors, "schema") < CURSOR_SCHEMA;
 
     // -- the two JSONL logs: resume at the byte cursor --------------------
     let mut offsets = Map::new();
     for (rel, prior) in [
-        (LOG_ROTATED, cursor_of(&cursors, LOG_ROTATED)),
-        (LOG_LIVE, cursor_of(&cursors, LOG_LIVE)),
+        (LOG_ROTATED, if bump { 0 } else { cursor_of(&cursors, LOG_ROTATED) }),
+        (LOG_LIVE, if bump { 0 } else { cursor_of(&cursors, LOG_LIVE) }),
     ] {
         let path = daemon_dir.join(rel);
         let content = match fs::read_to_string(&path) {
@@ -148,6 +160,7 @@ pub fn ingest_daemon(
         }
     }
     offsets.insert(LEDGER.to_string(), json!(0));
+    offsets.insert("schema".to_string(), json!(CURSOR_SCHEMA));
 
     write_cursors(&cursor_path(store), &offsets)?;
 
@@ -290,4 +303,65 @@ fn write_cursors(path: &Path, offsets: &Map<String, Value>) -> io::Result<()> {
     file.write_all(doc.as_bytes())?;
     file.write_all(b"\n")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    /// A v1 cursor (no schema, stale offsets) must not block the bump on
+    /// issue #90: one pass re-reads the log from 0, appends both the plain
+    /// and the `issue_closed` span, and the second pass is all duplicates.
+    #[test]
+    fn schema_bump_re_reads_and_appends_issue_closed() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let home = std::env::temp_dir()
+            .join(format!("spiral-ingest-{}", stamp));
+        let daemon_dir = std::env::temp_dir()
+            .join(format!("spiral-daemon-{}", stamp));
+        let logs = daemon_dir.join("logs");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&logs).expect("logs");
+        let line = format!(
+            "{{\"ts\":\"2026-12-12T21:06:24+00:00\",\"kind\":\"notify_only\",\
+              \"repo\":\"o/r\",\"issue\":50,\"action\":\"closed\"}}\n"
+        );
+        std::fs::write(logs.join("daemon.jsonl"), line.clone())
+            .expect("log");
+
+        let store = TraceStore::open(
+            PathBuf::from(&home).join("store"),
+        )
+        .expect("store");
+        // Simulate the pre-#90 world: schema absent, live file consumed.
+        std::fs::create_dir_all(home.join("cursors")).expect("cursors");
+        let len = logs.join("daemon.jsonl").metadata().unwrap().len();
+        std::fs::write(
+            home.join("cursors").join(CURSOR_FILE),
+            format!(
+                "{{\"schema\":1,\"logs/daemon.jsonl\":{}}}", len
+            ),
+        )
+        .expect("cursor");
+
+        let first = ingest_daemon(
+            &store, &daemon_dir, "test",
+        )
+        .expect("first pass");
+        assert_eq!(first.read, 1, "bump must re-read from 0");
+        assert_eq!(first.appended, 1, "the issue_closed span appends");
+        assert_eq!(first.parse_errors, 0);
+
+        let second = ingest_daemon(
+            &store, &daemon_dir, "test",
+        )
+        .expect("second pass");
+        assert_eq!(second.read, 0, "cursor consumed after the bump pass");
+        assert_eq!(second.appended, 0, "idempotent");
+    }
 }
