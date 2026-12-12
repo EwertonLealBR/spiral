@@ -1,4 +1,4 @@
-# Spiral - Your Local Software Factory
+# Spiral - Software Factory on Your Machine 
 
 
 <p align="center">
