@@ -9,6 +9,7 @@ pub mod catalog_store;
 pub mod credentials;
 pub mod factory_files;
 pub mod health;
+pub mod hooks;
 pub mod ingest;
 pub mod migrate;
 pub mod regressions;
