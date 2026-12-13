@@ -1,4 +1,4 @@
-# Spiral - Self-improving Software Factory on Your Machine
+# Spiral: Self-improving autonomous Software Factory on Your Machine that climbs higher every loop 
 
 <p align="center">
   <img src="docs/assets/spiral-logo-animated.gif" alt="Spiral logo: a spiral breaking out of its square, which tilts into a climbing helix and returns to the logo" width="200">
