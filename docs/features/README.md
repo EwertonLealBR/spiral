@@ -67,6 +67,14 @@ scripts/feature_records.py stats     # record count + validation errors
 Commit the regenerated `docs/capabilities.md` with the record; CI fails on a
 stale index.
 
+## CI
+
+`scripts/ci.sh` runs the gate on every pull request (`GH_TOKEN` comes from
+the workflow; the changed-file list is the `gh` API, with a `git diff`
+fallback). When the changed files cannot be determined the gate fails closed
+rather than passing silently. On a push it skips the gate but still checks
+the index and the records.
+
 ## Template files
 
 - [`_template/record.md`](_template/record.md) — copy this to start a record.
