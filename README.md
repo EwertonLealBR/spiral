@@ -1,4 +1,5 @@
-# Spiral: Self-improving Software Factory on Your Machine, Climbs Higher Every Loop 
+# Spiral: Self-improving Software Factory on Your Machine 
+
 
 <p align="center">
   <img src="docs/assets/spiral-logo-animated.gif" alt="Spiral logo: a spiral breaking out of its square, which tilts into a climbing helix and returns to the logo" width="200">
@@ -15,6 +16,8 @@
 </p>
 
 <p align="center"><b>Spiral — the loop engine's mission control</b></p>
+
+## Spiral Climbs Higher Every Loop 
 
 Lifecycle visibility for the agent fleet (the `issue-agent` daemon on this
 machine): which issues have agents **assigned**, where in the lifecycle each
