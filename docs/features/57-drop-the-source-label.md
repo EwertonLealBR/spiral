@@ -2,7 +2,7 @@
 issue: 57
 pr: 57
 area: repo
-status: reverted
+status: shipped
 date: 2026-12-10
 ---
 # drop the source label
