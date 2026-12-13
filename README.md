@@ -26,6 +26,15 @@ Re-scoped out of the issue-agent visibility ship by explicit user decision
 (2026-12-09): *"let's create a new repository named software_factory and
 implement the UI there"* / *"push this new repo to remote"*.
 
+## What it can do
+
+[`docs/capabilities.md`](docs/capabilities.md) is the generated index of every
+shipped capability, linked to its issue, pull request and status. Each entry
+comes from a small record in [`docs/features/`](docs/features/README.md); a
+pull request that changes product code must add one (or state
+`no-feature-record: <reason>`). The latest change digest lives in
+[`docs/digest/`](docs/digest/).
+
 ## Run (local, loopback only)
 
 ```bash
