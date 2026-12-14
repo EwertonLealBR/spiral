@@ -53,6 +53,7 @@ pub mod stage_history;
 pub mod state;
 pub mod stdout_sanitizer;
 pub mod stuck;
+pub mod sync;
 pub mod transcript;
 pub mod trigger_engine;
 pub mod verify;

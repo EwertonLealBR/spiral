@@ -176,6 +176,11 @@ pub trait GitHub {
     /// branch accumulated several (`--state all`), `None` when there is
     /// none.
     fn pr_for_branch(&self, repo: &str, branch: &str) -> Result<Option<PullRequest>, GhError>;
+    /// One pull request by number on `repo` (issue #182): the
+    /// reconciliation pass's per-row host read — `None` names a pull
+    /// request the host carries no answer for (removed), an `Err` a read
+    /// that failed for another reason; neither is ever read as a closure.
+    fn pr(&self, repo: &str, number: u64) -> Result<Option<PullRequest>, GhError>;
     /// The status-rollup checks of pull request `pr` on `repo` (the checks
     /// of the PR's head SHA).
     fn checks(&self, repo: &str, pr: u64) -> Result<Vec<Check>, GhError>;
@@ -862,6 +867,16 @@ pub struct FakeGitHub {
     /// each creation attempt on that pair consumes one; an exhausted
     /// queue creates the PR. `None` on the attempt means success.
     pr_create_flaws: PrCreateFlaws,
+    /// The per-PR by-number reads (issue #182): the reconciliation pass's
+    /// `gh pr view <nr>` — the configured truths. An unconfigured
+    /// (repo, number) answers `None` (the host carries no answer for one
+    /// it has removed).
+    prs_by_number: std::collections::BTreeMap<(String, u64), PullRequest>,
+    /// The queued per-PR read flaws (issue #182): each `pr()` call
+    /// consumes one queued error and fails with it before doing anything
+    /// else; an exhausted queue lets the call through — the same shape
+    /// the check-run calls' flaw queue has (issue #253).
+    pr_read_flaws: std::cell::RefCell<std::collections::VecDeque<GhError>>,
     failing_repo: Option<String>,
     /// The token's introspection answer (issue #246): the canned `gh
     /// api /installation` JSON (`Some(Ok(..))`), or the canned
@@ -883,7 +898,17 @@ impl FakeGitHub {
         self.prs
             .entry((repo.into(), branch.into()))
             .or_default()
-            .push(pr);
+            .push(pr.clone());
+        // The by-number read sees the same truth (issue #182).
+        self.prs_by_number.insert((repo.into(), pr.number), pr);
+        self
+    }
+
+    /// Queue one per-PR read flaw (issue #182): the next `pr()` read
+    /// consumes it and fails with it — the reconciliation tests inject
+    /// the rate-limit and the unreachable reads precisely.
+    pub fn with_pr_read_flaw(self, flaw: GhError) -> Self {
+        self.pr_read_flaws.borrow_mut().push_back(flaw);
         self
     }
 
@@ -1165,6 +1190,18 @@ impl GitHub for FakeGitHub {
                     .max_by(|a, b| ordered_ts(&a.created_at).cmp(&ordered_ts(&b.created_at)))
                     .cloned()
             }))
+    }
+
+    fn pr(&self, repo: &str, number: u64) -> Result<Option<PullRequest>, GhError> {
+        self.fail(repo)?;
+        // A queued flaw consumes one read (the same shape the check-run
+        // calls' flaw queue has, issue #253): the reconciliation's
+        // rate-limit and unreachable tests inject the read's failure
+        // precisely. An exhausted queue lets the call through.
+        if let Some(flaw) = self.pr_read_flaws.borrow_mut().pop_front() {
+            return Err(flaw);
+        }
+        Ok(self.prs_by_number.get(&(repo.to_string(), number)).cloned())
     }
 
     fn checks(&self, repo: &str, pr: u64) -> Result<Vec<Check>, GhError> {
@@ -1841,6 +1878,28 @@ impl GitHub for GhCli {
         // wins whichever order gh listed in.
         prs.sort_by_key(|pr| std::cmp::Reverse(ordered_ts(&pr.created_at)));
         Ok(prs.into_iter().next())
+    }
+
+    /// One pull request by number (issue #182): the reconciliation pass's
+    /// per-row read. `gh pr view` answers one row's truth; a missing or
+    /// removed pull request is gh's non-zero exit — the failure's
+    /// `stderr` is what the pass classifies (never interpreted as a
+    /// closure), `Ok(None)` never happens here.
+    fn pr(&self, repo: &str, number: u64) -> Result<Option<PullRequest>, GhError> {
+        let args = vec![
+            "pr".to_string(),
+            "view".to_string(),
+            number.to_string(),
+            "-R".into(),
+            repo.into(),
+            "--json".into(),
+            "number,title,headRefOid,state,createdAt,mergedAt".into(),
+        ];
+        let value = self.gh_json(&args)?;
+        // One view answers ONE object; the list parser's array shape is
+        // a different command. A single row parsed from the object, an
+        // error class on anything else — never a misread.
+        Ok(parse_pr_view(&value))
     }
 
     fn checks(&self, repo: &str, pr: u64) -> Result<Vec<Check>, GhError> {
@@ -2553,6 +2612,34 @@ fn nested_string(value: &Value, field: &str, key: &str) -> Option<String> {
         .and_then(|inner| inner.get(key))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// gh's `pr view --json number,title,headRefOid,state,createdAt,mergedAt`:
+/// ONE object, the reconciliation pass's per-row read (issue #182).
+/// A value that is not that object answers `None` — the host carries no
+/// such row (a removed PR), never a misread state.
+fn parse_pr_view(value: &Value) -> Option<PullRequest> {
+    let number = value.get("number")?.as_u64()?;
+    Some(PullRequest {
+        number,
+        title: value
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        body: None,
+        head_sha: as_string(value.get("headRefOid"), "pr headRefOid").unwrap_or_default(),
+        state: value
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_lowercase(),
+        created_at: as_string(value.get("createdAt"), "pr createdAt").unwrap_or_default(),
+        merged_at: value
+            .get("mergedAt")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 /// gh's `pr list --json number,title,body,headRefOid,state,createdAt,mergedAt`.
