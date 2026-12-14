@@ -23,8 +23,9 @@ use spiral_core::trigger_engine::{EventKind, HandoffPointer, TriggerAction, Trig
 use spiral_core::{
     app::{
         detail, factory_view, glyph, update, AppState, Effect, FactoryView, Filter, InspectorTab,
-        Msg, PaletteState, ReactorHealth, RunTail, RunView, Screen, StateGroup, StreamHealth,
-        Toast, TriggerDraft, TriggersCounts, TriggersView,
+        MergeGateOutcome, MergeGateRuleView, MergeGateView, Msg, PaletteState, ReactorHealth,
+        RunTail, RunView, Screen, StateGroup, StreamHealth, Toast, TriggerDraft, TriggersCounts,
+        TriggersView,
     },
     factory::Factory,
     scorecard::{Outcome, Scorecard},
@@ -134,6 +135,7 @@ fn state_with(items: Vec<ItemView>, selected: Option<ItemRef>) -> AppState {
         factory: None,
         factory_errors: None,
         triggers: None,
+        merge_gate: None,
         trigger_draft: TriggerDraft::default(),
         toast: None,
         force_start_sent: None,
@@ -1867,4 +1869,151 @@ fn a_pressed_button_pulses_until_the_trace_answers() {
         Some("spiral serve is not reachable".into())
     );
     assert_eq!(err_state.toast.as_ref().map(|toast| toast.ok), Some(false));
+}
+
+// ------------------------------------------------------------ merge gate (#235)
+
+/// The merge-gate view the worker would have answered with: observe
+/// mode, two rules, one gap warning, one hold and one observation —
+/// every queried text unique in the tree.
+fn merge_gate_view() -> MergeGateView {
+    MergeGateView {
+        mode: "observe".into(),
+        rules: vec![
+            MergeGateRuleView {
+                id: "frozen-paths".into(),
+                reason: "the frozen-paths reason".into(),
+                path_globs: vec!["scripts/ci.sh".into()],
+                content_patterns: Vec::new(),
+                max_added: None,
+                max_removed: None,
+                exclude_paths: Vec::new(),
+            },
+            MergeGateRuleView {
+                id: "oversized-diff".into(),
+                reason: "the oversized-diff reason".into(),
+                path_globs: Vec::new(),
+                content_patterns: Vec::new(),
+                max_added: Some(400),
+                max_removed: None,
+                exclude_paths: Vec::new(),
+            },
+        ],
+        warnings: vec![
+            "no merge-gate rule's path_globs covers docs/design.md (the sensitive configuration)"
+                .into(),
+        ],
+        holds: vec![MergeGateOutcome {
+            item: None,
+            sha: "abcdef1234567890".into(),
+            rules: vec!["frozen-paths".into(), "oversized-diff".into()],
+            run: Some(3),
+            ts: TS.into(),
+        }],
+        observations: vec![MergeGateOutcome {
+            item: Some("masoudghanbarii/spiral#235".into()),
+            sha: "beef9876543210000".into(),
+            rules: vec!["workflow-content".into()],
+            run: None,
+            ts: TS.into(),
+        }],
+        evaluations: 2,
+    }
+}
+
+#[test]
+fn the_merge_gate_screen_lists_the_mode_rules_gaps_and_outcomes() {
+    let mut state = state_with(three_items(), None);
+    state.screen = Screen::MergeGate;
+    state.merge_gate = Some(merge_gate_view());
+    // The tall canvas keeps the outcome grids out of the cull.
+    let view = sized_harness(state, egui::vec2(1024.0, 2400.0));
+
+    // The heading (distinct from the sidebar's bare "Merge gate" row).
+    view.get_by_label("Merge gate review");
+    // The observe banner: the rehearsal the operator promotes from.
+    view.get_by_label_contains("Mode: observe");
+    // The rule rows: the ids and each rule's matcher text.
+    view.get_by_label("frozen-paths");
+    view.get_by_label("oversized-diff");
+    view.get_by_label("paths: scripts/ci.sh");
+    view.get_by_label("+400 cap");
+    // The gap warning names the uncovered path.
+    view.get_by_label_contains("docs/design.md");
+    // The outcome tables and the recorded evaluated count.
+    view.get_by_label("Holds (1)");
+    view.get_by_label("Observations (1)");
+    view.get_by_label("Evaluations recorded: 2");
+    // The hold's row: the fleet shape (no item), the truncated head and
+    // the fired rules joined.
+    view.get_by_label("(fleet)");
+    view.get_by_label("abcdef123456");
+    view.get_by_label("frozen-paths, oversized-diff");
+    // The observation's row names the item, its head and its rule.
+    view.get_by_label("masoudghanbarii/spiral#235");
+    view.get_by_label("beef98765432");
+    view.get_by_label("workflow-content");
+}
+
+#[test]
+fn the_merge_gate_screen_names_an_absent_tripwire() {
+    // No view yet: the screen says the read is on its way.
+    let mut state = state_with(three_items(), None);
+    state.screen = Screen::MergeGate;
+    let view = harness(state);
+    view.get_by_label("Merge gate review");
+    view.get_by_label(
+        "No merge-gate view yet — the checkout's factory and the traces read on entry.",
+    );
+
+    // A view with no definition (mode off, no rules, nothing recorded)
+    // says the tripwire is off.
+    let mut state = state_with(three_items(), None);
+    state.screen = Screen::MergeGate;
+    state.merge_gate = Some(MergeGateView {
+        mode: "off".into(),
+        ..MergeGateView::default()
+    });
+    let view = sized_harness(state, egui::vec2(1024.0, 768.0));
+    view.get_by_label(
+        "The checkout's factory defines no [merge_gate] rules — the tripwire is off.",
+    );
+}
+
+#[test]
+fn clicking_merge_gate_in_the_sidebar_switches_the_screen() {
+    // The taller canvas keeps the sidebar's newest bottom row clickable.
+    let mut view = sized_harness(state_with(three_items(), None), egui::vec2(1024.0, 1200.0));
+
+    // The sidebar entry switches the central panel to the gate.
+    view.get_by_label("Merge gate").click();
+    view.run();
+
+    assert_eq!(view.state().screen, Screen::MergeGate);
+    // The view arrives with the worker's load; until then the screen
+    // says so.
+    view.get_by_label(
+        "No merge-gate view yet — the checkout's factory and the traces read on entry.",
+    );
+}
+
+#[test]
+fn the_gate_view_folds_in_through_its_message() {
+    let mut state = state_with(three_items(), None);
+    let effects = update(&mut state, Msg::ShowScreen(Screen::MergeGate));
+
+    // Entering the screen asks the worker for the gate's read.
+    assert_eq!(state.screen, Screen::MergeGate);
+    assert_eq!(effects, vec![Effect::LoadMergeGate]);
+    assert_eq!(state.merge_gate, None);
+
+    // A successful read folds in whole.
+    let gate_view = merge_gate_view();
+    update(&mut state, Msg::MergeGateLoaded(Ok(gate_view.clone())));
+    assert_eq!(state.merge_gate, Some(gate_view));
+
+    // A failed read keeps the last good view: a transient read failure
+    // does not blank the screen.
+    update(&mut state, Msg::MergeGateLoaded(Err("store closed".into())));
+    assert!(state.merge_gate.is_some());
 }

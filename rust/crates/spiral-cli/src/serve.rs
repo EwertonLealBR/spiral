@@ -27,7 +27,9 @@ use spiral_core::authz::{
     collect_resources, collect_scopes, scopes_allow, strip_provenance, websocket_accept,
     ws_parse_frame, ws_text_frame, Credential, FIELD_SCOPE,
 };
+use spiral_core::factory::MergeGateMode;
 use spiral_core::lifecycle;
+use spiral_core::merge_gate;
 use spiral_core::retry::Rejection;
 use spiral_core::scorecard::{scorecards, Outcome, Scorecard};
 use spiral_core::span::{span_id, ts_key, ItemRef, Span, Stage};
@@ -2486,6 +2488,133 @@ fn reviews_payload(home: &PathBuf) -> Value {
     serde_json::json!({"reviews": rows, "parse_errors": parse_errors})
 }
 
+/// GET /api/merge_gate (issue #235): the merge-gate tripwire's read —
+/// the committed rule set and mode of the loadable factory, the
+/// glob-gap warnings of that rule set and every recorded hold and
+/// observation off the traces (item-bound and fleet spans). Fail-soft:
+/// a store that cannot open or a factory that cannot load answers with
+/// the pieces it still knows, never a 500 for the console's data face.
+fn api_merge_gate(options: &Options) -> Vec<u8> {
+    let json = |code: u16, value: Value| {
+        send(
+            code,
+            value.to_string().as_bytes(),
+            "application/json; charset=utf-8",
+        )
+    };
+    let home = resolve_home(options);
+    let payload = match std::panic::catch_unwind(|| merge_gate_payload(&home)) {
+        Ok(p) => p,
+        Err(_) => serde_json::json!({"mode": "off", "rules": [], "warnings": [],
+            "holds": [], "observations": [], "evaluations": 0,
+            "error": "RuntimeError: merge gate read panicked"}),
+    };
+    json(200, payload)
+}
+
+/// The GET /api/merge_gate read (fail-soft, issue #235): everything the
+/// tripwire's panel and audit need in one bounded answer.
+fn merge_gate_payload(home: &PathBuf) -> Value {
+    let on_error = |message: String| {
+        serde_json::json!({
+            "mode": "off",
+            "rules": [],
+            "warnings": [],
+            "holds": [],
+            "observations": [],
+            "evaluations": 0,
+            "error": message.chars().take(200).collect::<String>(),
+        })
+    };
+    // The committed definition: mode, rules, warnings. No loadable
+    // definition is honest `off` + empty — the tripwire has no say.
+    let factory = review_factory();
+    let (mode, rules, warnings) = match &factory {
+        Some((factory, _)) => {
+            let mut mode = merge_gate::mode_word(factory.merge_gate.mode);
+            if factory.merge_gate.mode == MergeGateMode::Off {
+                mode = "off";
+            }
+            let warnings = merge_gate::glob_gap_warnings(&factory.merge_gate);
+            let rules: Vec<Value> = factory
+                .merge_gate
+                .rules
+                .iter()
+                .map(|rule| {
+                    serde_json::json!({
+                        "id": rule.id,
+                        "reason": rule.reason,
+                        "path_globs": rule.path_globs,
+                        "content_patterns": rule.content_patterns,
+                        "max_added": rule.max_added,
+                        "max_removed": rule.max_removed,
+                        "exclude_paths": rule.exclude_paths,
+                    })
+                })
+                .collect();
+            (mode, rules, warnings)
+        }
+        None => ("off", Vec::new(), Vec::new()),
+    };
+    // The recorded outcomes: holds, observations, evaluated count off
+    // the traces, the item-bound spans plus the fleet ones.
+    let mut holds: Vec<Value> = Vec::new();
+    let mut observations: Vec<Value> = Vec::new();
+    let mut evaluations = 0_usize;
+    let mut note = |spans: &[Span]| {
+        for span in spans {
+            match span.kind.as_str() {
+                "merge_gate_held" => holds.push(gate_row(span)),
+                "merge_gate_observed" => observations.push(gate_row(span)),
+                "merge_gate_evaluated" => evaluations += 1,
+                _ => {}
+            }
+        }
+    };
+    match TraceStore::open(home) {
+        Ok(store) => {
+            match store.read_all_items() {
+                Ok(batch) => {
+                    let (spans_by_item, _) = batch.into_spans();
+                    for spans in spans_by_item.values() {
+                        note(spans);
+                    }
+                }
+                Err(e) => return on_error(format!("trace store listing: {e}")),
+            }
+            for span in store.fleet_spans() {
+                note(std::slice::from_ref(&span));
+            }
+        }
+        Err(e) => return on_error(format!("trace store: {e}")),
+    }
+    serde_json::json!({
+        "mode": mode,
+        "rules": rules,
+        "warnings": warnings,
+        "holds": holds,
+        "observations": observations,
+        "evaluations": evaluations,
+    })
+}
+
+/// One hold or observation row of the merge-gate panel: the item (when
+/// the span carries one), the evaluated head, the fired rule ids, the
+/// run and the stamp.
+fn gate_row(span: &Span) -> Value {
+    serde_json::json!({
+        "item": span.item.as_ref().map(|item| item.to_string()),
+        "sha": span.attrs.get("sha").cloned().unwrap_or(Value::Null),
+        "rules": span
+            .attrs
+            .get("rules")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+        "run": span.run,
+        "ts": span.ts,
+    })
+}
+
 /// One item's review row: the current round (token, SHA, reviewer,
 /// requested stamp), the fold state, the merge verdict when the factory
 /// gates the repo, and the item's recorded decisions.
@@ -3486,7 +3615,7 @@ pub const DASHBOARD_CREDENTIAL_ID: &str = "dashboard";
 /// The loopback console's scopes: every read of the shipped dashboard
 /// plus its retry button, the real-time stream, and the provenance
 /// fields the work-item cards render.
-pub const DASHBOARD_SCOPES: [&str; 19] = [
+pub const DASHBOARD_SCOPES: [&str; 20] = [
     "read:lifecycle",
     "read:workitems",
     "read:scorecards",
@@ -3502,6 +3631,9 @@ pub const DASHBOARD_SCOPES: [&str; 19] = [
     // review rounds and records the reviewer's decision.
     "read:reviews",
     "write:reviews",
+    // The merge-gate tripwire's console (issue #235): the dashboard
+    // reads the committed rules, the warnings and the recorded holds.
+    "read:merge_gate",
     // The triggers console (issue #131): the dashboard lists the rules
     // and manages them (create, patch, delete).
     "read:triggers",
@@ -3573,6 +3705,7 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
         ("GET", "/api/hooks") => resource_route("hooks"),
         ("GET", "/api/triggers") => resource_route("triggers"), // issue #131
         ("GET", "/api/reviews") => resource_route("reviews"),   // issue #129
+        ("GET", "/api/merge_gate") => resource_route("merge_gate"), // issue #235
         ("GET", "/api/sessions") => resource_route("sessions"), // issue #149
         ("GET", "/api/batch") => resource_route("batch"),       // issue #264
         // The stream upgrade: `?item=` narrows the subscription (and
@@ -4483,6 +4616,8 @@ fn handle_conn(mut stream: TcpStream, options: &Options, retry_guard: &RetryGuar
         api_hooks(options, &query)
     } else if path == "/api/reviews" {
         api_reviews(options) // issue #129
+    } else if path == "/api/merge_gate" {
+        api_merge_gate(options) // issue #235
     } else if path == "/api/sessions" {
         // The session list (issue #149): the field gate rides the
         // caller's credential; `?item=` narrows one work item's

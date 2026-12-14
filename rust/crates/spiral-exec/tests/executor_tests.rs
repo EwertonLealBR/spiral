@@ -170,6 +170,7 @@ fn factory() -> Factory {
         builder: Default::default(),
         loop_guard: spiral_core::factory::LoopGuardConfig::default(),
         stuck: None,
+        merge_gate: Default::default(),
         intake_routing: spiral_core::factory::IntakeRouting::default(),
         ci: spiral_core::factory::Ci::default(),
         schema: 1,

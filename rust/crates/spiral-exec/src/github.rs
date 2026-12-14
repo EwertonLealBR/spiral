@@ -272,6 +272,10 @@ pub trait GitHub {
     /// app's release-hold and retrigger actions. Removing a label the
     /// issue does not carry is not an error for gh.
     fn remove_label(&self, repo: &str, number: u64, label: &str) -> Result<(), GhError>;
+    /// The labels of issue `number` of `repo` (issue #235): the
+    /// merge-gate tripwire's stale-label cleanup reads the labels the
+    /// pull request carries now before it drops the gate's stale ones.
+    fn issue_labels(&self, repo: &str, number: u64) -> Result<Vec<String>, GhError>;
     /// Assign one login to issue `number` of `repo` (issue #41): the
     /// runner's in-flight visibility, the daemon's `assignment_apply`.
     fn add_assignee(&self, repo: &str, number: u64, login: &str) -> Result<(), GhError>;
@@ -284,6 +288,17 @@ pub trait GitHub {
     /// before it writes the done note — the daemon's `gh api …
     /// /comments?per_page=50` read. A missing body survives as no read.
     fn issue_comments(&self, repo: &str, number: u64) -> Result<Vec<String>, GhError>;
+    /// The id of issue `number`'s first comment carrying `needle`
+    /// (issue #235): the merge-gate verdict's dedup needle — the HTML
+    /// marker naming the evaluated head and the fired rule ids. `None`
+    /// when no comment carries it, the post's green light.
+    fn comment_id_for(&self, repo: &str, number: u64, needle: &str)
+        -> Result<Option<u64>, GhError>;
+    /// Edit one comment's body (issue #235): `gh api -X PATCH
+    /// repos/<repo>/issues/comments/<id> -F body=<body>` — the same
+    /// comment the gate owns, updated in place instead of a second post
+    /// (the dedup contract, pitfall 3).
+    fn edit_comment(&self, repo: &str, comment_id: u64, body: &str) -> Result<(), GhError>;
     /// The daemon token's effective permissions (issue #246): the
     /// GitHub App installation endpoint (`gh api /installation`) and
     /// its `permissions` map, parsed — the introspection the merge
@@ -780,6 +795,12 @@ type PrCreateFlaws = std::cell::RefCell<
     std::collections::BTreeMap<(String, String), std::collections::VecDeque<Option<GhError>>>,
 >;
 
+/// The id the fake's first comment answers (issue #235): posted and
+/// preset comments alike number from 9500, clear of the created issues
+/// (1000+), the created hooks (9000+) and the created check runs
+/// (8000+).
+const FAKE_COMMENT_ID_BASE: u64 = 9500;
+
 /// The in-memory [`GitHub`] (ADR-0001 D2): the tests' fake. Everything
 /// unconfigured answers read-only defaults — no PR for a branch, no checks,
 /// no releases, an `unknown` branch CI, and a default open issue for any
@@ -820,6 +841,20 @@ pub struct FakeGitHub {
     /// plus what [`FakeGitHub::with_comments`] preset — the read side of
     /// [`GitHub::issue_comments`] (issue #41).
     texts: std::cell::RefCell<std::collections::BTreeMap<(String, u64), Vec<String>>>,
+    /// The comment bodies by id (issue #235): `(id → (repo, issue,
+    /// body))`, the read side of the gate's dedup needle
+    /// ([`GitHub::comment_id_for`]) and of [`GitHub::edit_comment`].
+    /// Every comment — preset or posted — gets an id from 9500.
+    comment_bodies: std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64, String)>>,
+    /// The id the next comment answers (issue #235), from 9500 — clear
+    /// of both the created issues (1000+) and the created check runs
+    /// (8000+).
+    next_comment: std::cell::Cell<u64>,
+    /// The labels each `(repo, issue)` carries right now (issue #235):
+    /// the `add_label`/`remove_label` calls keep their call records AND
+    /// this state, so the gate's stale-label cleanup reads the labels
+    /// back the way the real `gh api …/labels` answers.
+    label_state: std::cell::RefCell<std::collections::BTreeMap<(String, u64), Vec<String>>>,
     releases_created: std::cell::RefCell<Vec<ReleaseCall>>,
     /// Every `run_workflow` call, in call order (issue #34).
     workflow_calls: std::cell::RefCell<Vec<WorkflowCall>>,
@@ -1120,14 +1155,33 @@ impl FakeGitHub {
 
     /// Configure the issue's comment bodies `issue_comments` answers
     /// with (issue #41) — the agent's landed reporter comments a test
-    /// wants the runner's `· summary` scan to find.
+    /// wants the runner's `· summary` scan to find. Each preset body
+    /// also registers with an id the gate's dedup read addresses.
     pub fn with_comments(self, repo: &str, number: u64, bodies: Vec<String>) -> Self {
         let key = (repo.to_string(), number);
         self.texts
             .borrow_mut()
             .entry(key)
             .or_default()
-            .extend(bodies);
+            .extend(bodies.clone());
+        {
+            let mut posted = self.comment_bodies.borrow_mut();
+            for body in bodies {
+                let id = FAKE_COMMENT_ID_BASE + self.next_comment.get();
+                self.next_comment.set(self.next_comment.get() + 1);
+                posted.insert(id, (repo.into(), number, body));
+            }
+        }
+        self
+    }
+
+    /// Configure the labels one issue carries right now (issue #235):
+    /// the merge-gate re-run's stale-label cleanup reads them; the
+    /// `add_label`/`remove_label` calls keep the state fresh.
+    pub fn with_issue_labels(self, repo: &str, number: u64, labels: Vec<String>) -> Self {
+        self.label_state
+            .borrow_mut()
+            .insert((repo.into(), number), labels);
         self
     }
 
@@ -1321,6 +1375,14 @@ impl GitHub for FakeGitHub {
             .entry(key)
             .or_default()
             .push(body.into());
+        // The gate's dedup read (issue #235): every posted comment gets
+        // a stable id the `comment_id_for` scan and the `edit_comment`
+        // update address.
+        let id = FAKE_COMMENT_ID_BASE + self.next_comment.get();
+        self.next_comment.set(self.next_comment.get() + 1);
+        self.comment_bodies
+            .borrow_mut()
+            .insert(id, (repo.into(), number, body.into()));
         Ok(())
     }
 
@@ -1332,6 +1394,11 @@ impl GitHub for FakeGitHub {
             label: label.into(),
             added: true,
         });
+        let mut state = self.label_state.borrow_mut();
+        let labels = state.entry((repo.into(), number)).or_default();
+        if !labels.iter().any(|known| known == label) {
+            labels.push(label.into());
+        }
         Ok(())
     }
 
@@ -1343,6 +1410,13 @@ impl GitHub for FakeGitHub {
             label: label.into(),
             added: false,
         });
+        if let Some(labels) = self
+            .label_state
+            .borrow_mut()
+            .get_mut(&(repo.into(), number))
+        {
+            labels.retain(|known| known != label);
+        }
         Ok(())
     }
 
@@ -1372,6 +1446,61 @@ impl GitHub for FakeGitHub {
         self.fail(repo)?;
         let key = (repo.to_string(), number);
         Ok(self.texts.borrow().get(&key).cloned().unwrap_or_default())
+    }
+
+    fn issue_labels(&self, repo: &str, number: u64) -> Result<Vec<String>, GhError> {
+        self.fail(repo)?;
+        Ok(self
+            .label_state
+            .borrow()
+            .get(&(repo.to_string(), number))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn comment_id_for(
+        &self,
+        repo: &str,
+        number: u64,
+        needle: &str,
+    ) -> Result<Option<u64>, GhError> {
+        self.fail(repo)?;
+        for (id, (comment_repo, comment_issue, body)) in self.comment_bodies.borrow().iter() {
+            if comment_repo == repo && *comment_issue == number && body.contains(needle) {
+                return Ok(Some(*id));
+            }
+        }
+        Ok(None)
+    }
+
+    fn edit_comment(&self, repo: &str, comment_id: u64, body: &str) -> Result<(), GhError> {
+        self.fail(repo)?;
+        let (old, key) = {
+            let mut bodies = self.comment_bodies.borrow_mut();
+            let Some(entry) = bodies.get_mut(&comment_id) else {
+                return Err(GhError::Failed {
+                    stderr: format!("PATCH repos/…/issues/comments/{comment_id}: no such comment"),
+                });
+            };
+            if entry.0 != repo {
+                return Err(GhError::Failed {
+                    stderr: format!(
+                        "PATCH repos/…/issues/comments/{comment_id}: belongs to {}",
+                        entry.0
+                    ),
+                });
+            }
+            let old = std::mem::replace(&mut entry.2, body.to_string());
+            (old, (entry.0.clone(), entry.1))
+        };
+        // The texts map mirrors the comments API read: the edited body
+        // replaces the old one there, so `issue_comments` sees the edit.
+        if let Some(list) = self.texts.borrow_mut().get_mut(&key) {
+            if let Some(slot) = list.iter_mut().find(|text| **text == old) {
+                *slot = body.into();
+            }
+        }
+        Ok(())
     }
 
     fn token_permissions(&self) -> Result<TokenPermissions, GhError> {
@@ -2414,6 +2543,76 @@ impl GitHub for GhCli {
             .filter_map(|entry| entry.get("body").and_then(Value::as_str))
             .map(str::to_string)
             .collect())
+    }
+
+    /// The issue's labels (issue #235): `gh api
+    /// repos/<repo>/issues/<number>/labels?per_page=50` — the read the
+    /// gate's stale-label cleanup takes before it drops the prefix's
+    /// stale members.
+    fn issue_labels(&self, repo: &str, number: u64) -> Result<Vec<String>, GhError> {
+        let args = vec![
+            "api".to_string(),
+            format!("repos/{repo}/issues/{number}/labels?per_page=50"),
+        ];
+        let value = self.gh_json(&args)?;
+        let Some(list) = value.as_array() else {
+            return Err(GhError::Json("issue labels: not a list".into()));
+        };
+        Ok(list
+            .iter()
+            .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect())
+    }
+
+    /// The id of the issue's first comment carrying the needle (issue
+    /// #235): the same comments read the bodies scan, but the `id` is
+    /// kept — the handle the gate's edit-addressed dedup needs.
+    fn comment_id_for(
+        &self,
+        repo: &str,
+        number: u64,
+        needle: &str,
+    ) -> Result<Option<u64>, GhError> {
+        let args = vec![
+            "api".to_string(),
+            format!("repos/{repo}/issues/{number}/comments?per_page=50"),
+        ];
+        let value = self.gh_json(&args)?;
+        let Some(list) = value.as_array() else {
+            return Err(GhError::Json("issue comments: not a list".into()));
+        };
+        for entry in list {
+            let body = entry
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if body.contains(needle) {
+                // The comments API answers an integer id; anything else
+                // is an unreadable answer, not a missing needle.
+                let id = entry
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| GhError::Json("issue comments: comment id missing".into()))?;
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Edit one comment's body (issue #235): `gh api -X PATCH
+    /// repos/<repo>/issues/comments/<id> -F body=<body>` — the dedup
+    /// contract's update in place.
+    fn edit_comment(&self, repo: &str, comment_id: u64, body: &str) -> Result<(), GhError> {
+        let args = vec![
+            "api".to_string(),
+            "-X".to_string(),
+            "PATCH".to_string(),
+            format!("repos/{repo}/issues/comments/{comment_id}"),
+            "-F".to_string(),
+            format!("body={body}"),
+        ];
+        self.gh_run(&args)
     }
 
     /// The token's effective permissions (issue #246): `gh api

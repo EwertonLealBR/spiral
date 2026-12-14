@@ -450,6 +450,143 @@ fn default_count_window_seconds() -> u64 {
     3600
 }
 
+/// The merge-gate tripwire's mode (issue #235), parsed from the
+/// lowercase strings of `factory.toml`'s `[merge_gate]` table:
+/// `"off"`, `"observe"`, `"enforce"`.
+///
+/// This ladder lives inside the table, not in `[modes]`: the tripwire is
+/// not a spend capability whose promotion follows the shadow-rehearsal
+/// ladder (ADR-0001 D10) but a deterministic read-only evaluation the
+/// operator tunes by looking at what observe records. `observe` logs and
+/// labels without blocking; `enforce` is where the hold bites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MergeGateMode {
+    /// Do nothing; the tripwire is absent (the pre-#235 behaviour).
+    #[default]
+    Off,
+    /// Evaluate, record and label, but hold nothing.
+    Observe,
+    /// Evaluate, record, label **and hold** the merge when a rule fires.
+    Enforce,
+}
+
+/// One `[[merge_gate.rules]]` entry of `factory.toml` (issue #235): the
+/// declarative tripwire rule. A rule names at least one matcher —
+/// `path_globs`, `content_patterns` or a size threshold — a reason the
+/// gate posts verbatim, and an optional `exclude_paths` narrowing.
+///
+/// Content patterns are deterministic **keyword literals**: matched
+/// case-insensitively as substrings of the added or modified diff lines.
+/// No regular-expression engine rides along (ADR-0001 D13), and the same
+/// keyword list reads back from the file exactly as it went in — the
+/// auditability the tripwire is built for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeGateRule {
+    /// The rule's id; unique across `merge_gate.rules` (checked by
+    /// [`validate`]) and the stable name comments, labels and the
+    /// tripwire panel name it by.
+    pub id: String,
+    /// The human reason, posted on the held pull request verbatim —
+    /// a label without a reason comment is pitfall 8, so `validate`
+    /// refuses the empty reason.
+    pub reason: String,
+    /// The path globs the rule fires on. The [`crate::ci::glob_match`]
+    /// semantics of `frozen.paths` and `[ci]` apply, and a path glob
+    /// reads the **renamed** path of a moved file — the diff parsing
+    /// carries rename detection so a moved frozen path cannot hide
+    /// behind its old name (issue #235 pitfall 5). Optional.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path_globs: Vec<String>,
+    /// The keyword literals (case-insensitive substrings) the rule fires
+    /// on when an added or modified diff line carries one. Optional.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub content_patterns: Vec<String>,
+    /// The largest number of added lines the diff may carry; a bigger
+    /// diff fires (the limit itself stays quiet, so `0` holds any
+    /// addition). Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_added: Option<u64>,
+    /// The largest number of removed lines the diff may carry. Optional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_removed: Option<u64>,
+    /// The path globs a content or size rule never reads: test
+    /// directories, generated trees, fixtures. Optional; a path-glob rule
+    /// never excludes (its matcher is the paths themselves).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_paths: Vec<String>,
+    /// Whether the content matcher tolerates comment lines: `true`
+    /// (the default, spelled out so the definition stays auditable)
+    /// skips lines the file's language opens as comments — the
+    /// keyword-in-a-comment false positive is pitfall 6. Content
+    /// patterns only; a rule without content patterns ignores it.
+    #[serde(
+        default = "default_merge_gate_ignore_comments",
+        skip_serializing_if = "is_true"
+    )]
+    pub ignore_comments: bool,
+}
+
+/// The default of `[[merge_gate.rules]]` `ignore_comments` (issue #235):
+/// comment lines never match (pitfall 6).
+fn default_merge_gate_ignore_comments() -> bool {
+    true
+}
+
+/// `#[serde(skip_serializing_if)]` helper for `ignore_comments`'s
+/// explicit-when-true spelling: the comment rule's default is written in
+/// every definition that keeps it.
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// The `[merge_gate]` table of `factory.toml` (issue #235): the
+/// deterministic merge-gate tripwire — the declarative rules evaluated
+/// against every pull request's diff before any probabilistic judge sees
+/// it. Absent (the default) is `mode = "off"` with no rules: an existing
+/// factory needs no edit.
+///
+/// The rules ride the definition file (ADR-0001 D9), so the gate the
+/// daemon runs is the one the repository's history records — never a
+/// script beside it ([`crate::merge_gate`] evaluates, the executor and
+/// the ingest fold act).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeGate {
+    /// The tripwire's ladder: `observe` records and labels without
+    /// holding, `enforce` holds. Written out (no `#[serde(default)]`
+    /// silent string) so a definition that turns the gate on says so in
+    /// words.
+    #[serde(default)]
+    pub mode: MergeGateMode,
+    /// The rules, evaluated in file order; every fired rule's `reason`
+    /// is collected into the gate's verdict. Optional; empty with a
+    /// non-off `mode` is a configured-but-empty tripwire ([`validate`]
+    /// warns nothing — it holds nothing, honestly).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<MergeGateRule>,
+    /// The prefix of the outcome labels the gate applies (`gate-hold`,
+    /// …) and cleans up on a re-run — the stale-label rule (issue #235
+    /// pitfall 4). Only labels the gate itself manages carry the prefix;
+    /// `validate` requires the literal form `label-` shaped. Absent is
+    /// the `gate-` default (the executor's `prefix_of` fills it in),
+    /// written only when the definition overrides it — so the export
+    /// round-trips (`parse(to_toml(f)) == f`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_prefix: Option<String>,
+}
+
+impl Default for MergeGate {
+    fn default() -> Self {
+        Self {
+            mode: MergeGateMode::Off,
+            rules: Vec::new(),
+            label_prefix: None,
+        }
+    }
+}
+
 /// The factory definition, `factory/factory.toml` (ADR-0001 D9). Unknown
 /// keys are an error, so the file cannot grow a field the code does not
 /// know about. (`Eq` is gone since issue #34: `[watch]` carries a ratio.)
@@ -493,6 +630,10 @@ pub struct Factory {
     /// keeps the module defaults.
     #[serde(default)]
     pub stuck: Option<crate::stuck::StuckConfig>,
+    /// The `[merge_gate]` table (issue #235): the deterministic
+    /// merge-gate tripwire. Absent is `mode = "off"` with no rules.
+    #[serde(default)]
+    pub merge_gate: crate::factory::MergeGate,
     /// The `[quality_budget]` table (spiral #116): the ratcheting
     /// baseline of static quality metrics — `capture` measures the
     /// codebase into it, `factory check` (the CI gate) enforces it,
@@ -835,6 +976,106 @@ pub fn validate(factory: &Factory, invariants: &Invariants) -> Result<(), Vec<St
             errors.push(
                 "factory.toml: ci.security_paths (the security allowlist) must not be empty".into(),
             );
+        }
+    }
+
+    // The [merge_gate] table (issue #235): rule hygiene — unique ids,
+    // non-empty reasons, at least one matcher per rule, no empty glob or
+    // pattern, a label prefix of the `name-` shape, and a mode spelled
+    // in the ladder's vocabulary (the parse already rejects other
+    // words; the deny_unknown_fields rejects other keys).
+    if factory.merge_gate.mode != MergeGateMode::Off || !factory.merge_gate.rules.is_empty() {
+        let mut seen: Vec<&String> = Vec::new();
+        for (i, rule) in factory.merge_gate.rules.iter().enumerate() {
+            if seen.contains(&&rule.id) {
+                errors.push(format!(
+                    "factory.toml: merge_gate.rules[{}].id {:?} repeats a rule id",
+                    i, rule.id
+                ));
+            }
+            seen.push(&rule.id);
+            if rule.id.trim().is_empty() {
+                errors.push(format!(
+                    "factory.toml: merge_gate.rules[{}].id must not be empty",
+                    i
+                ));
+            }
+            if rule.reason.trim().is_empty() {
+                errors.push(format!(
+                    "factory.toml: merge_gate.rules[{}].id {:?} carries an empty \
+                     reason — a label without a posted reason is a held nobody \
+                     can audit (issue #235 pitfall 8)",
+                    i, rule.id
+                ));
+            }
+            let matchers = !rule.path_globs.is_empty()
+                || !rule.content_patterns.is_empty()
+                || rule.max_added.is_some()
+                || rule.max_removed.is_some();
+            if !matchers {
+                errors.push(format!(
+                    "factory.toml: merge_gate.rules[{}] {:?} names no matcher — \
+                     give it path_globs, content_patterns or a size threshold",
+                    i, rule.id
+                ));
+            }
+            for (name, list) in [
+                ("path_globs", &rule.path_globs),
+                ("exclude_paths", &rule.exclude_paths),
+            ] {
+                let mut rule_seen: Vec<&String> = Vec::new();
+                for glob in list {
+                    if glob.trim().is_empty() {
+                        errors.push(format!(
+                            "factory.toml: merge_gate.rules[{}] {}.{} holds an empty glob",
+                            i, rule.id, name
+                        ));
+                    }
+                    if rule_seen.contains(&glob) {
+                        errors.push(format!(
+                            "factory.toml: merge_gate.rules[{}] {}.{} repeats the \
+                             glob {glob:?}",
+                            i, rule.id, name
+                        ));
+                    }
+                    rule_seen.push(glob);
+                }
+            }
+            for pattern in &rule.content_patterns {
+                if pattern.trim().is_empty() {
+                    errors.push(format!(
+                        "factory.toml: merge_gate.rules[{}] {}.content_patterns \
+                         holds an empty pattern",
+                        i, rule.id
+                    ));
+                }
+            }
+            if let Some(max) = rule.max_added {
+                if max == 0 {
+                    errors.push(format!(
+                        "factory.toml: merge_gate.rules[{}] {}.max_added is 0 — \
+                         drop the size matcher instead of a rule that never fires",
+                        i, rule.id
+                    ));
+                }
+            }
+            if let Some(max) = rule.max_removed {
+                if max == 0 {
+                    errors.push(format!(
+                        "factory.toml: merge_gate.rules[{}] {}.max_removed is 0 — \
+                         drop the size matcher instead of a rule that never fires",
+                        i, rule.id
+                    ));
+                }
+            }
+        }
+        if let Some(prefix) = factory.merge_gate.label_prefix.as_deref() {
+            if !prefix.ends_with('-') || prefix.len() < 2 {
+                errors.push(format!(
+                    "factory.toml: merge_gate.label_prefix {prefix:?} must end in \
+                     '-' — it prefixes the outcome labels the gate manages"
+                ));
+            }
         }
     }
 
