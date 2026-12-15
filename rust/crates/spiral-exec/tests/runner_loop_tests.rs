@@ -3498,11 +3498,10 @@ fn an_idled_serve_turns_a_retry_span_into_a_rerun_of_the_same_item() {
         .filter(|span| span.kind == "run_started")
         .collect();
     assert_eq!(starts.len(), 2, "the item's run count grew");
-    let rerun_start = starts
+    let rerun_start = *starts
         .iter()
         .find(|span| span.attrs.contains_key("follow_up"))
         .expect("the rerun's start span");
-    let rerun_start = *rerun_start;
     let new_run = rerun_start.run.expect("the rerun numbered");
     assert_eq!(
         rerun_start.attrs.get("follow_up").and_then(|v| v.as_str()),
