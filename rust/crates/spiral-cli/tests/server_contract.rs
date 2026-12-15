@@ -2148,3 +2148,133 @@ fn test_reviews_post_refuses_malformed_bodies() {
     assert!(payload["reviews"].as_array().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------- merge gate (#235)
+
+/// The merge-gate read route (issue #235): a GET needs `read:merge_gate`
+/// and the resource is in the shipped scope vocabulary; POST is
+/// un-routed (a None permission, the 501 Python parity) — the gate is
+/// read-only, holds live in the traces, never in a dashboard write.
+#[test]
+fn test_merge_gate_route_is_read_only() {
+    let read = server::route_permission("GET", "/api/merge_gate", "").expect("a GET permission");
+    assert_eq!(read.action, "read");
+    assert_eq!(read.resource, "merge_gate");
+    assert!(server::route_permission("POST", "/api/merge_gate", "").is_none());
+    assert!(server::DASHBOARD_SCOPES.contains(&"read:merge_gate"));
+}
+
+/// One span without an item: the fleet shape the gate's holds ride
+/// (the hold is per head, not per work item).
+fn fleet_span(ts: &str, kind: &str, attrs: serde_json::Value) -> Span {
+    Span::new(
+        span_id("daemon", &format!("{ts}{kind}")),
+        ts.into(),
+        None,
+        None,
+        Stage::Intake,
+        kind,
+        "daemon",
+        "3fa9c1e2b7d0",
+        attrs.as_object().cloned().unwrap_or_default(),
+    )
+}
+
+/// The merge-gate endpoint reads the gate's outcomes off the traces:
+/// the item-bound observations, the fleet holds and the evaluated
+/// count, next to the committed mode and rules the checkout's factory
+/// carries (none loadable here: honest `off` + empty, issue #235).
+#[test]
+fn test_merge_gate_lists_holds_observations_and_evaluations() {
+    let home = tmp_path("merge-gate-read");
+    {
+        let store = TraceStore::open(&home).unwrap();
+        store
+            .append(&work_span(
+                "masoudghanbarii/spiral#235",
+                None,
+                "2026-12-10T10:00:00Z",
+                "merge_gate_observed",
+                serde_json::json!({
+                    "sha": "abc123def4567890",
+                    "rules": ["frozen-paths", "workflow-content"],
+                }),
+            ))
+            .unwrap();
+        store
+            .append(&fleet_span(
+                "2026-12-10T11:00:00Z",
+                "merge_gate_held",
+                serde_json::json!({
+                    "sha": "beef42beef42beef42",
+                    "rules": ["oversized-diff"],
+                }),
+            ))
+            .unwrap();
+        for ts in ["2026-12-10T09:00:00Z", "2026-12-10T09:01:00Z"] {
+            store
+                .append(&fleet_span(
+                    ts,
+                    "merge_gate_evaluated",
+                    serde_json::json!({"mode": "observe", "rules": [], "sha": "feed00"}),
+                ))
+                .unwrap();
+        }
+        // A work span of another kind never lands in the gate's read.
+        store
+            .append(&work_span(
+                "masoudghanbarii/spiral#235",
+                Some(2),
+                "2026-12-10T10:30:00Z",
+                "event_seen",
+                serde_json::json!({}),
+            ))
+            .unwrap();
+    }
+    let mut options = make_options(None, None);
+    options.home = home.clone();
+    let httpd = AgentDashboard::new("127.0.0.1", 0, options).unwrap();
+    let port = httpd.listener.local_addr().unwrap().port();
+    std::thread::spawn(move || httpd.serve_forever());
+
+    let (status, body, _) = get(port, "/api/merge_gate");
+    assert_eq!(status, 200);
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    // No loadable factory in the test's working directory: the
+    // tripwire reads honestly off.
+    assert_eq!(payload["mode"], serde_json::json!("off"));
+    assert_eq!(payload["rules"], serde_json::json!([]));
+    assert_eq!(payload["warnings"], serde_json::json!([]));
+    // The one fleet hold and the one item-bound observation, each row
+    // naming the head, the fired rules and the item.
+    assert_eq!(payload["holds"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        payload["holds"][0],
+        serde_json::json!({
+            "item": null,
+            "sha": "beef42beef42beef42",
+            "rules": ["oversized-diff"],
+            "run": null,
+            "ts": "2026-12-10T11:00:00Z",
+        })
+    );
+    assert_eq!(payload["observations"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        payload["observations"][0]["item"],
+        serde_json::json!("masoudghanbarii/spiral#235")
+    );
+    assert_eq!(
+        payload["observations"][0]["sha"],
+        serde_json::json!("abc123def4567890")
+    );
+    assert_eq!(payload["evaluations"], serde_json::json!(2));
+
+    // Read-only at the HTTP surface too: POST stays the 501 parity.
+    let (status, body, _) = post(port, "/api/merge_gate", b"{}");
+    assert_eq!(status, 501);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["error"],
+        serde_json::json!("unsupported method")
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

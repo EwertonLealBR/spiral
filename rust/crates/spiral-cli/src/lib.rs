@@ -17,6 +17,7 @@ pub mod connection_lifecycle;
 pub mod credproxy;
 pub mod experiment;
 pub mod factory;
+pub mod gate;
 pub mod hooks;
 pub mod ingest;
 pub mod intake;

@@ -78,6 +78,52 @@ security_paths = [
   "security/**",
 ]
 
+# issue #235: the deterministic merge-gate tripwire — declarative rules
+# over a pull request's diff, evaluated by `spiral gate` (the pure
+# spiral-core::merge_gate verdict; no judge, no grace window). The gate
+# ships in `observe`: every evaluation is recorded and the fired rules
+# labelled on the pull request with their reason comment, but nothing
+# holds — the operator reads the observe record (the tripwire panel,
+# `GET /api/merge_gate`) and promotes to `enforce` deliberately. The
+# rules start with the highest-signal surfaces: the frozen paths (a
+# diff that touches them is the classic silent-ratchet move), CI
+# workflow edits (pitfall 6: added lines only, comments skipped), and
+# a size cap that flags outsized diffs without a body of context.
+# content_patterns are case-insensitive keyword literals (no regex —
+# ADR-0001 D13 bans third-party deps beyond the three).
+[merge_gate]
+mode = "observe"
+label_prefix = "gate-"
+
+[[merge_gate.rules]]
+id = "frozen-paths"
+reason = "This pull request touches a frozen path (workflows, invariants, release or CI scripts). Frozen paths are load-bearing: change them only with the operator's explicit say-so, in a dedicated pull request named for it."
+path_globs = [
+  ".github/workflows/**",
+  "scripts/ci.sh",
+  "scripts/release_gate.sh",
+  "scripts/release.sh",
+  "factory/invariants.toml",
+]
+exclude_paths = []
+
+[[merge_gate.rules]]
+id = "workflow-content"
+reason = "This pull request adds CI workflow content. Added workflow lines run in every future build: the operator reviews each one before it lands (comments are skipped; only added lines count)."
+path_globs = [".github/workflows/*"]
+content_patterns = ["runs-on:", "secrets.", "curl ", "actions/", "workflow_dispatch"]
+exclude_paths = []
+
+[[merge_gate.rules]]
+id = "migration-edits"
+reason = "This pull request edits a database migration. Migrations are write-once in deployed checkouts: edit only with a fresh, explicitly numbered migration."
+path_globs = ["database/migrations/*"]
+
+[[merge_gate.rules]]
+id = "oversized-diff"
+reason = "This pull request's diff is >400 added lines. Reviewers need a context-rich, reviewable change: split it, or say why the size is necessary in the description."
+max_added = 400
+
 # issue #139: the webhook loop guard — at intake, before the queue, the
 # sender's stable account id (the rename-proof numeric identity, never the
 # display login) is checked: the agent's own account and every registered
@@ -246,7 +292,6 @@ reviewers = []
 
 
 
-
 # issue #180: the ratchet moves for the agent governance gate — the
 # diff-measurement git fixtures in the runner agent's test module and
 # the gate's span-attr reads add 8 panicking calls (test verdicts and
@@ -256,13 +301,20 @@ reviewers = []
 # verdicts and fixtures only; the sync paths answer words and data,
 # never a panic). Every other limit is untouched.
 
+# issue #235: the ratchet moves for the merge-gate tripwire — the
+# tripwire's own test module (parser, evaluator, verdict, comment and
+# span shapes), the gate CLI's apply/evaluate tests, and the panel,
+# endpoint and worker read tests add 23 panicking calls (test verdicts
+# and read paths only; the gate itself answers words, enums and
+# Result, never a panic). Every other limit is untouched.
+
 [[quality_budget.metrics]]
 name = "lint_suppressions"
 limit = 36
 since = "2026-12-14T23:09:49Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 3089
+limit = 3112
 since = "2026-12-14T23:14:59Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
