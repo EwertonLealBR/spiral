@@ -1353,7 +1353,19 @@ impl GitHub for FakeGitHub {
         if let Some(flaw) = self.pr_read_flaws.borrow_mut().pop_front() {
             return Err(flaw);
         }
-        Ok(self.prs_by_number.get(&(repo.to_string(), number)).cloned())
+        if let Some(found) = self.prs_by_number.get(&(repo.to_string(), number)).cloned() {
+            return Ok(Some(found));
+        }
+        // The branch-keyed storage (`pr_for_branch`'s `prs`): a test may
+        // have configured the pull request there; one scan by number,
+        // and a miss stays the no-answer answer (`None`).
+        Ok(self
+            .prs
+            .iter()
+            .filter(|((key_repo, _), _)| key_repo == repo)
+            .flat_map(|(_, prs)| prs.iter())
+            .find(|candidate| candidate.number == number)
+            .cloned())
     }
 
     fn checks(&self, repo: &str, pr: u64) -> Result<Vec<Check>, GhError> {
@@ -2187,12 +2199,13 @@ impl GitHub for GhCli {
             "-R".into(),
             repo.into(),
             "--json".into(),
-            "number,title,headRefOid,state,createdAt,mergedAt".into(),
+            "number,title,body,headRefOid,state,createdAt,mergedAt".into(),
         ];
         let value = self.gh_json(&args)?;
         // One view answers ONE object; the list parser's array shape is
         // a different command. A single row parsed from the object, an
-        // error class on anything else — never a misread.
+        // error class on anything else — never a misread. The body rides
+        // the read (issue #248): the visual-evidence gate's description.
         Ok(parse_pr_view(&value))
     }
 
@@ -3070,7 +3083,10 @@ fn parse_pr_view(value: &Value) -> Option<PullRequest> {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string(),
-        body: None,
+        body: value
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         head_sha: as_string(value.get("headRefOid"), "pr headRefOid").unwrap_or_default(),
         state: value
             .get("state")
@@ -3092,30 +3108,36 @@ fn parse_pr_list(value: &Value) -> Result<Vec<PullRequest>, GhError> {
         .ok_or_else(|| GhError::Json("pr list is not an array".into()))?;
     let mut prs = Vec::with_capacity(entries.len());
     for entry in entries {
-        prs.push(PullRequest {
-            number: entry
-                .get("number")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| GhError::Json("pr has no number".into()))?,
-            title: entry
-                .get("title")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            body: entry
-                .get("body")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            head_sha: as_string(entry.get("headRefOid"), "pr headRefOid")?,
-            state: as_string(entry.get("state"), "pr state")?.to_lowercase(),
-            created_at: as_string(entry.get("createdAt"), "pr createdAt")?,
-            merged_at: entry
-                .get("mergedAt")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-        });
+        prs.push(parse_pr_object(entry)?);
     }
     Ok(prs)
+}
+
+/// One pull request from one gh JSON entry (`number,title,body,
+/// headRefOid,state,createdAt,mergedAt`).
+fn parse_pr_object(entry: &Value) -> Result<PullRequest, GhError> {
+    Ok(PullRequest {
+        number: entry
+            .get("number")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| GhError::Json("pr has no number".into()))?,
+        title: entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        body: entry
+            .get("body")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        head_sha: as_string(entry.get("headRefOid"), "pr headRefOid")?,
+        state: as_string(entry.get("state"), "pr state")?.to_lowercase(),
+        created_at: as_string(entry.get("createdAt"), "pr createdAt")?,
+        merged_at: entry
+            .get("mergedAt")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
 }
 
 /// One check-run row → a [`CheckRun`] (issue #253). `external_id` and
