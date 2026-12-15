@@ -4,6 +4,7 @@
 //! is passed in as a parameter. Enforced by `tests/purity.rs`.
 
 pub mod action_class;
+pub mod admission;
 pub mod app;
 pub mod assignment;
 pub mod attribution;
