@@ -321,6 +321,12 @@ pub struct Modes {
     /// Optional key; factories default to off.
     #[serde(default)]
     pub script: Mode,
+    /// The stage-action catalog (issue #188): `off` makes the stage
+    /// moves callable by no one, `shadow` appends the recorded decision
+    /// without folding it, `on` moves. Optional key; factories default
+    /// to off, so an old definition never opens the write path.
+    #[serde(default)]
+    pub stage: Mode,
 }
 
 /// The `[promotion]` table of `factory.toml` (ADR-0001 D10): how many

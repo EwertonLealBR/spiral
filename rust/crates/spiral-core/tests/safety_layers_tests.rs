@@ -178,6 +178,7 @@ fn test_factory() -> Factory {
         modes: Modes {
             script: Mode::Off,
             optimize: Mode::Off,
+            stage: Mode::Off,
             delivery: Mode::Off,
             verify: Mode::On,
             release: Mode::Shadow,

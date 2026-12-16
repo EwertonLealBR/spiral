@@ -22,6 +22,7 @@ pub mod provenance;
 pub mod regressions;
 pub mod run_logs;
 pub mod setup_store;
+pub mod stage_actions;
 pub mod stage_history;
 pub mod stage_index;
 pub mod switch_store;

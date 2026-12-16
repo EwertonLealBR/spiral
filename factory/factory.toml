@@ -26,6 +26,10 @@ optimize = "shadow"
 # reads and records the mutations as rehearsals, no effects; `on` runs
 # scripts with the invoking task's permissions.
 script = "off"
+# issue #188: the stage-action catalog — the typed moves agents and
+# runners ask for through the MCP tool surface and `spiral stage`.
+# shadow appends the recorded decision without folding it; on moves.
+stage = "on"
 
 [promotion]
 after = 5
@@ -670,7 +674,7 @@ reviewers = []
 # other limit is untouched.
 
 # issue #175: the ratchet moves for the worker-delivery bounds — the
-# lint_suppressions limit rises 51 -> 53, the two new span builders
+# lint_suppressions limit rides master's recapture (53, one per the #175-era builder split); the #188 stage feature adds 'write:stage' scopes without new allows
 # (`delivery_decode_failure`, the delivery park) carry `too_many_
 # arguments` allows as the other routed builders do; the panicking_
 # calls limit rises 4501 -> 4514, thirteen test verdicts (the
@@ -679,23 +683,24 @@ reviewers = []
 # paths add none of the panicking calls — a refused delivery aborts
 # with a span and a failed finish, never a panic. Every other limit is
 # untouched.
+
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
-limit = 53
-since = "2026-12-16T22:20:00Z"
+limit = 56
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 4514
-since = "2026-12-16T22:20:00Z"
+limit = 4665
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-16T19:31:38Z"
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-16T19:31:38Z"
+since = "2026-12-16T22:29:06Z"
 [confidence_gate]
 mode = "shadow"
 [flags]

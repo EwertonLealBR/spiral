@@ -932,6 +932,32 @@ pub fn fold_traced(spans: &[Span], mut trace: Option<&mut Vec<Transition>>) -> I
                     state = Some(ItemState::Queued);
                 }
             }
+            "stage_moved" => {
+                // The stage-action catalog's move (issue #188): the one
+                // span the executor appended sets the state from
+                // `attrs.to` — the special stages included, so the
+                // Done-like `closed` closes the item and a move back
+                // into `backlog` re-opens (re-drafts) it, right here in
+                // the fold. A shadow decision records without effect:
+                // the attrs' `shadow` flag leaves the state as it is,
+                // the decision trail only. An unreadable `to` is
+                // skipped, never guessed (the fold's line reader's
+                // tolerance, per kind).
+                if let Some((to, reopens)) =
+                    crate::stage_action::fold_target(&span.attrs).filter(|_| {
+                        !span
+                            .attrs
+                            .get(crate::stage_action::SHADOW_ATTR)
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                {
+                    state = Some(to.state());
+                    if reopens {
+                        view.reopened = true;
+                    }
+                }
+            }
             "force_started" => {
                 // The operator's manual run trigger (issue #141): the
                 // pre-analysis gates were bypassed at the endpoint, and
