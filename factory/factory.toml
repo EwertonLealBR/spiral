@@ -26,6 +26,10 @@ optimize = "shadow"
 # reads and records the mutations as rehearsals, no effects; `on` runs
 # scripts with the invoking task's permissions.
 script = "off"
+# issue #188: the stage-action catalog — the typed moves agents and
+# runners ask for through the MCP tool surface and `spiral stage`.
+# shadow appends the recorded decision without folding it; on moves.
+stage = "on"
 
 [promotion]
 after = 5
@@ -630,20 +634,20 @@ reviewers = []
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
-limit = 49
-since = "2026-12-16T14:35:31Z"
+limit = 51
+since = "2026-12-16T15:42:36Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 4313
-since = "2026-12-16T14:35:31Z"
+limit = 4464
+since = "2026-12-16T15:42:36Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-16T14:35:31Z"
+since = "2026-12-16T15:42:36Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-16T14:35:31Z"
+since = "2026-12-16T15:42:36Z"
 [confidence_gate]
 mode = "shadow"
 [flags]

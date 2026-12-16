@@ -206,6 +206,7 @@ fn factory() -> Factory {
         modes: spiral_core::factory::Modes {
             script: spiral_core::factory::Mode::Off,
             optimize: spiral_core::factory::Mode::Off,
+            stage: spiral_core::factory::Mode::Off,
             delivery: spiral_core::factory::Mode::Off,
             verify: Mode::On,
             release: Mode::Shadow,

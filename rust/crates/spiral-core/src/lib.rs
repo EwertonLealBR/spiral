@@ -77,6 +77,7 @@ pub mod settings_sync;
 pub mod signatures;
 pub mod skills;
 pub mod span;
+pub mod stage_action;
 pub mod stage_history;
 pub mod stage_pipeline;
 pub mod state;

@@ -84,12 +84,16 @@ pub enum EventKind {
     RunStarted,
     /// An agent run finished.
     RunFinished,
+    /// A stage-action catalog move landed (issue #188): the item's
+    /// stage changed by the guarded move action, and every declarative
+    /// automation keyed on the move may fire.
+    StageMoved,
 }
 
 impl EventKind {
     /// Every event kind, in vocabulary order (the API's and the UI's
     /// event list).
-    pub const ALL: [EventKind; 11] = [
+    pub const ALL: [EventKind; 12] = [
         EventKind::PrMerged,
         EventKind::PrClosed,
         EventKind::PrOpened,
@@ -101,6 +105,7 @@ impl EventKind {
         EventKind::Queued,
         EventKind::RunStarted,
         EventKind::RunFinished,
+        EventKind::StageMoved,
     ];
 
     /// The event kind's canonical name (its serialisation: the span
@@ -118,6 +123,7 @@ impl EventKind {
             EventKind::Queued => "queued",
             EventKind::RunStarted => "run_started",
             EventKind::RunFinished => "run_finished",
+            EventKind::StageMoved => "stage_moved",
         }
     }
 
