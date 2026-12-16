@@ -377,6 +377,67 @@ fn table_row_anti_churn_off_building_is_ignored() {
     assert_eq!(state_of(&view), Some(ItemState::Verifying));
 }
 
+/// `governance_intake` with a `rejected` decision from `Building` →
+/// `Failed` (issue #180): the improvement-PR intake's rejection
+/// terminates the run exactly as the anti-churn verdict does — the
+/// fold reads the span's `decision`, not its kind alone.
+#[test]
+fn table_row_governance_intake_rejection_from_building_is_failed() {
+    let view = fold(&[
+        sp("2026-12-10T21:00:00Z", "run_started", Some(11), json!({})),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "governance_intake",
+            Some(11),
+            json!({
+                "reason": "governance-intake",
+                "decision": "rejected",
+                "lane": "budget-raise",
+                "reasons": ["the proposal names no evidence"]
+            }),
+        ),
+    ]);
+    assert_eq!(state_of(&view), Some(ItemState::Failed));
+}
+
+/// A `governance_intake` span with an `accepted` decision folds like
+/// any other fact: the item's state is untouched (issue #180).
+#[test]
+fn table_row_governance_intake_acceptance_changes_nothing() {
+    let view = fold(&[
+        sp("2026-12-10T21:00:00Z", "run_started", Some(11), json!({})),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "governance_intake",
+            Some(11),
+            json!({"reason": "governance-intake", "decision": "accepted"}),
+        ),
+    ]);
+    assert_eq!(state_of(&view), Some(ItemState::Building));
+}
+
+/// A `governance_intake` rejection while the state is not `Building`
+/// leaves it alone (issue #180): the anti-churn precedent — an item
+/// already verifying carries an earlier round's real work.
+#[test]
+fn table_row_governance_intake_off_building_is_ignored() {
+    let view = fold(&[
+        sp(
+            "2026-12-10T21:00:00Z",
+            "pr_opened",
+            Some(11),
+            json!({"pr": 77}),
+        ),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "governance_intake",
+            Some(11),
+            json!({"reason": "governance-intake", "decision": "rejected"}),
+        ),
+    ]);
+    assert_eq!(state_of(&view), Some(ItemState::Verifying));
+}
+
 /// `diff_size_exceeded` from `Building` → `Failed` (issue #243):
 /// the diff-size guardrail's verdict terminates an otherwise-clean
 /// run whose changeset overflowed the configured ceiling — the
@@ -494,6 +555,153 @@ fn table_row_parked_is_parked() {
     assert_eq!(
         state_of(&one("2026-12-10T21:00:00Z", "parked", json!({}))),
         Some(ItemState::Parked)
+    );
+}
+
+// ------------------------------------- the park's status note (issue #186)
+
+/// The executor's park span (`attrs.note`, the verifier's own park
+/// words) folds the note onto the parked view: the operator surface
+/// reads *why* the item sits parked, the same words the span carries.
+#[test]
+fn the_park_note_folds_with_the_park() {
+    let view = fold(&[
+        sp("2026-12-10T21:00:00Z", "run_started", Some(11), json!({})),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "pr_opened",
+            Some(11),
+            json!({"pr": 7}),
+        ),
+        sp(
+            "2026-12-10T21:02:00Z",
+            "parked",
+            None,
+            json!({"sha": "abc", "note": "verifier unavailable"}),
+        ),
+    ]);
+    assert_eq!(state_of(&view), Some(ItemState::Parked));
+    assert_eq!(view.park_note.as_deref(), Some("verifier unavailable"));
+}
+
+/// The governance park carries both the stable `reason` code and the
+/// prose `note`; the note (the span's own spellings, `note` first) is
+/// what the view speaks.
+#[test]
+fn the_governance_parks_note_wins_over_its_reason_code() {
+    let view = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "parked",
+        None,
+        json!({
+            "reason": "anti-churn-parked",
+            "note": "the anti-churn stop rule parked the item after 3 churn-rejected runs",
+        }),
+    )]);
+    assert_eq!(state_of(&view), Some(ItemState::Parked));
+    assert_eq!(
+        view.park_note.as_deref(),
+        Some("the anti-churn stop rule parked the item after 3 churn-rejected runs")
+    );
+}
+
+/// A park span without a note falls back through the span's own
+/// spellings: the governance `reason` code alone names the park.
+#[test]
+fn the_park_reason_code_names_the_park_when_no_note_rides() {
+    let view = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "parked",
+        None,
+        json!({"reason": "anti-churn-parked"}),
+    )]);
+    assert_eq!(state_of(&view), Some(ItemState::Parked));
+    assert_eq!(view.park_note.as_deref(), Some("anti-churn-parked"));
+}
+
+/// A dispatch denial (`run_denied`, issue #208) parks too: its `detail`
+/// prose is the note; one with neither `detail` nor `note` speaks the
+/// stable `reason` code — the refusal the ticket reads.
+#[test]
+fn the_run_denial_carries_its_own_note() {
+    let detailed = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "run_denied",
+        None,
+        json!({
+            "reason": "owner_unresolved",
+            "detail": "the owner lost mid queue — the account's membership lapsed",
+        }),
+    )]);
+    assert_eq!(
+        detailed.park_note.as_deref(),
+        Some("the owner lost mid queue — the account's membership lapsed")
+    );
+    let coded = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "run_denied",
+        None,
+        json!({"reason": "no_principal"}),
+    )]);
+    assert_eq!(coded.park_note.as_deref(), Some("no_principal"));
+}
+
+/// The newest park wins: a re-park replaces the earlier note wholesale
+/// (the view speaks the present truth, never the history).
+#[test]
+fn the_newest_park_note_wins() {
+    let view = fold(&[
+        sp(
+            "2026-12-10T21:00:00Z",
+            "parked",
+            None,
+            json!({"note": "verifier unavailable"}),
+        ),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "parked",
+            None,
+            json!({"note": "verifier status not published"}),
+        ),
+    ]);
+    assert_eq!(state_of(&view), Some(ItemState::Parked));
+    assert_eq!(
+        view.park_note.as_deref(),
+        Some("verifier status not published")
+    );
+}
+
+/// The note rides only a live `Parked` state: a re-queued (or delivered)
+/// item's park note is a stale inference the view never carries — the
+/// failure-reason precedent — and the field never serialises on it.
+#[test]
+fn the_park_note_leaves_the_view_with_the_parked_state() {
+    let parked = fold(&[
+        sp("2026-12-10T21:00:00Z", "event_seen", None, json!({})),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "parked",
+            None,
+            json!({"note": "verifier unavailable"}),
+        ),
+        sp("2026-12-10T21:02:00Z", "run_started", Some(11), json!({})),
+    ]);
+    assert_eq!(state_of(&parked), Some(ItemState::Building));
+    assert_eq!(parked.park_note, None);
+
+    // The JSON the API serves carries the field only while it has a note
+    // (a pre-#186 view serialises exactly as before).
+    let json = serde_json::to_value(&parked).unwrap();
+    assert!(json.get("park_note").is_none());
+    let note = serde_json::to_value(one(
+        "2026-12-10T21:00:00Z",
+        "parked",
+        json!({"note": "verifier unavailable"}),
+    ))
+    .unwrap();
+    assert_eq!(
+        note.get("park_note"),
+        Some(&serde_json::json!("verifier unavailable"))
     );
 }
 
@@ -2279,4 +2487,156 @@ mod failure_log_field {
         assert_eq!(view.state, Some(ItemState::Live));
         assert!(view.failure_log.is_none());
     }
+}
+
+// -------------------------------------------------- the run context (#185)
+
+/// The run's own record carries where it executed (issue #185): the
+/// `run_started`/`run_finished` context folds into the view, a later
+/// run superseding the earlier one.
+#[test]
+fn the_run_context_folds_from_the_run_records() {
+    use spiral_core::factory::RunContext;
+    let stamp = |ts: &str, kind: &str, run: Option<u64>, context: Option<RunContext>| {
+        let mut record = sp(ts, kind, run, json!({}));
+        record.run_context = context;
+        record
+    };
+    let view = fold(&[
+        stamp(
+            "2026-12-10T21:00:00Z",
+            "run_started",
+            Some(11),
+            Some(RunContext::Worktree),
+        ),
+        stamp(
+            "2026-12-10T21:05:00Z",
+            "run_started",
+            Some(12),
+            Some(RunContext::Isolated),
+        ),
+    ]);
+    assert_eq!(view.run_context, Some(RunContext::Isolated));
+    assert_eq!(view.run_context_misplaced, 0);
+    // The pre-#185 posture: no run carried a context, the view names
+    // none and serialises neither new key.
+    let plain = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "run_started",
+        Some(11),
+        json!({}),
+    )]);
+    assert_eq!(plain.run_context, None);
+    assert_eq!(plain.run_context_misplaced, 0);
+    let Ok(line) = serde_json::to_string(&plain) else {
+        panic!("the view does not serialise");
+    };
+    assert!(!line.contains("run_context"), "{line}");
+}
+
+/// A context on a non-run record is a misplaced stamp: counted, never
+/// applied — a `verdict` span's context can never pose as the run's.
+#[test]
+fn a_run_context_on_a_non_run_record_is_surfaced_not_applied() {
+    use spiral_core::factory::RunContext;
+    let mut verdict = sp(
+        "2026-12-10T21:00:00Z",
+        "verdict",
+        Some(11),
+        json!({ "overall": "pass" }),
+    );
+    verdict.run_context = Some(RunContext::Shared);
+    let view = fold(&[verdict.clone()]);
+    assert_eq!(view.run_context, None);
+    assert_eq!(view.run_context_misplaced, 1);
+    // Both together: the misplaced count stands beside the genuine
+    // value the run record carries.
+    let mut start = sp("2026-12-10T21:01:00Z", "run_started", Some(11), json!({}));
+    start.run_context = Some(RunContext::Isolated);
+    let view = fold(&[verdict, start]);
+    assert_eq!(view.run_context, Some(RunContext::Isolated));
+    assert_eq!(view.run_context_misplaced, 1);
+}
+
+/// The runner fleet rides the fold (issue #184): a queued or
+/// run-family record's `attrs.runner` names the view's fleet — the
+/// newest carries (a start replaces the queue's stamp, a later run
+/// replaces the earlier one) — and a stamp on any other kind, a blank
+/// name, or no stamp at all reads never-carried.
+#[test]
+fn the_runner_fleet_folds_off_the_newest_run_record() {
+    let view = fold(&[
+        sp(
+            "2026-12-10T21:00:00Z",
+            "queued",
+            None,
+            json!({ "runner": "fleet-a" }),
+        ),
+        sp(
+            "2026-12-10T21:01:00Z",
+            "run_started",
+            Some(11),
+            json!({ "runner": "fleet-b" }),
+        ),
+    ]);
+    assert_eq!(
+        view.runner.as_deref(),
+        Some("fleet-b"),
+        "the newest run's stamp carries"
+    );
+    // The queue's stamp alone (no start yet) reads fine.
+    let view = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "queued",
+        None,
+        json!({ "runner": "fleet-a" }),
+    )]);
+    assert_eq!(view.runner.as_deref(), Some("fleet-a"));
+    // A stamp on some other kind never lands.
+    let view = fold(&[sp(
+        "2026-12-10T21:02:00Z",
+        "verdict",
+        Some(11),
+        json!({ "runner": "fleet-c" }),
+    )]);
+    assert_eq!(view.runner, None, "a non-run record's stamp is not read");
+    // A blank stamp (or no stamp) reads as never-carried.
+    let view = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "queued",
+        None,
+        json!({ "runner": "" }),
+    )]);
+    assert_eq!(view.runner, None);
+    assert_eq!(
+        state_of(&fold(&[sp(
+            "2026-12-10T21:00:00Z",
+            "run_started",
+            Some(11),
+            json!({})
+        )])),
+        Some(ItemState::Building)
+    );
+    // Serialisation stays additive: a fleet-less view names no runner
+    // key at all.
+    let plain = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "run_started",
+        Some(11),
+        json!({}),
+    )]);
+    let Ok(line) = serde_json::to_string(&plain) else {
+        panic!("the view does not serialise");
+    };
+    assert!(!line.contains("\"runner\""), "{line}");
+    let stamped = fold(&[sp(
+        "2026-12-10T21:00:00Z",
+        "queued",
+        None,
+        json!({ "runner": "fleet-a" }),
+    )]);
+    let Ok(line) = serde_json::to_string(&stamped) else {
+        panic!("the view does not serialise");
+    };
+    assert!(line.contains("\"runner\":\"fleet-a\""), "{line}");
 }

@@ -42,7 +42,14 @@ use spiral_core::span::{span_id, ts_key, ItemRef, Span, Stage};
 use spiral_core::stage_history::{latest_run_status, parse_stage, RunStatus, CHAIN_DEPTH};
 use spiral_core::state::{self, ItemState, ItemView};
 use spiral_core::sync_plan::{SyncAttemptId, SyncPlanError};
+use spiral_core::task_chat::{
+    action_verb, bind, binding_mode, classify_action, derived_request_id, intake_request,
+    message_entry_id, message_span, observe_reply, raise_class, request_entry_id, revalidate,
+    Intake, LifecycleClass, PendingQuestion, Policy, RequestStatus, RunBinding, ATTR_BOUND_RUN,
+    ATTR_CLASS, ATTR_REQUEST_ID,
+};
 use spiral_core::trigger_engine::{EventKind, TriggerAction, TriggerRule};
+use spiral_store::chat_store::{AppendStatus, ChatEntry, ChatState, ChatStore, ChatStoreError};
 use spiral_store::pipeline_store;
 use spiral_store::run_logs;
 use spiral_store::stage_history as stage_store;
@@ -52,6 +59,7 @@ use spiral_store::trigger_state;
 
 use crate::batch;
 use crate::pr;
+use spiral_core::run_lifecycle::{self, Slot};
 use spiral_exec::github::GhCli;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, Write};
@@ -84,6 +92,11 @@ pub const RETRY_GUARD_WINDOW_S: f64 = 300.0;
 /// The POST-body cap of the retry endpoint (a note, at most — anything
 /// larger is refused without reading it).
 pub const RETRY_BODY_CAP: usize = 64 * 1024;
+
+/// The janitor tick (issue #176): how often the server's in-memory
+/// run-slot retention fires. The interval is unconditional — it exists
+/// precisely so pruning never depends on a count or a single signal.
+pub const SLOT_PRUNE_INTERVAL_S: std::time::Duration = std::time::Duration::from_secs(60);
 
 // -------------------------------------------------------- force-start (#141)
 
@@ -859,8 +872,21 @@ pub enum StartError {
 /// stuck disabled state). The guard is server-process memory — a restart
 /// forgets it, which is safe: the slots exist to slow the same process's
 /// double submits, not to gate the store.
+///
+/// The slots are also the server's longest-lived in-memory run entries
+/// (issue #176): every accepted retry, force-start, archive and restore
+/// writes one, and — without a retention pass — every one of them would
+/// outlive its window forever, the map growing by every served work
+/// item for the process's whole life. The entries now carry their last
+/// update ([`Slot::updated_s`]) and the pure policy
+/// ([`spiral_core::run_lifecycle::prune`]) decides the eviction; the
+/// janitor thread in [`AgentDashboard::serve_forever`] drives it on the
+/// fixed [`SLOT_PRUNE_INTERVAL_S`] schedule, so an abandoned slot — the
+/// accepted retry no third POST ever revisits, the completion no
+/// release observed — leaves on the next tick by the time fallback
+/// alone.
 pub struct RetryGuard {
-    slots: Mutex<HashMap<String, f64>>,
+    slots: Mutex<HashMap<String, Slot>>,
 }
 
 impl RetryGuard {
@@ -872,15 +898,18 @@ impl RetryGuard {
 
     /// Check-and-reserve in one step (the race-free pair): `Some`
     /// rejects — a slot is pending and frees in that many seconds; `None`
-    /// admits — the slot is recorded (or refreshed) under `now`.
+    /// admits — the slot is recorded (or refreshed) under `now`. (The
+    /// guard never marks its slots terminal — a release removes its
+    /// slot at once (issue #115) — so the pending check reads only the
+    /// stamp, and the janitor's prune rides [`Slot::updated_s`].)
     pub fn admit(&self, item: &str, now: f64, window_s: f64) -> Option<f64> {
         let mut slots = self.slots.lock().unwrap();
-        if let Some(accepted) = slots.get(item) {
-            if now - accepted < window_s {
-                return Some((window_s - (now - accepted)).max(1.0));
+        if let Some(slot) = slots.get(item) {
+            if now - slot.updated_s < window_s {
+                return Some((window_s - (now - slot.updated_s)).max(1.0));
             }
         }
-        slots.insert(item.to_string(), now);
+        slots.insert(item.to_string(), Slot::fresh(now));
         None
     }
 
@@ -888,6 +917,17 @@ impl RetryGuard {
     /// available again immediately (issue #115).
     pub fn release(&self, item: &str) {
         self.slots.lock().unwrap().remove(item);
+    }
+
+    /// The lifecycle prune (issue #176): drop every slot whose window
+    /// has elapsed — the retention policy the janitor drives, and the
+    /// only eviction an abandoned slot (a run completed externally, no
+    /// release of its own) ever gets. Returns the count removed. The
+    /// per-entry predicates are the pure policy's; nothing here gates
+    /// on a count, a lease read or any other single condition.
+    pub fn prune(&self, now: f64, window_s: f64) -> usize {
+        let mut slots = self.slots.lock().unwrap();
+        run_lifecycle::prune(&mut slots, now, window_s)
     }
 }
 
@@ -938,8 +978,25 @@ impl AgentDashboard {
             .unwrap_or_else(|_| "127.0.0.1".to_string())
     }
 
-    /// serve_forever: one detached thread per connection (daemon_threads).
+    /// serve_forever: one detached thread per connection (daemon_threads),
+    /// plus the run-slot janitor (issue #176): a thread on the fixed
+    /// [`SLOT_PRUNE_INTERVAL_S`] schedule whose tick prunes the guard's
+    /// in-memory run slots unconditionally — never gated on an
+    /// expired-lease count or any other single metric — so entries
+    /// their run completed externally (no release ever arrived) leave
+    /// by the time fallback and the process's memory tracks the work it
+    /// is serving, not every entry it has ever served.
     pub fn serve_forever(&self) {
+        let guard = Arc::clone(&self.retry_guard);
+        let _ = std::thread::Builder::new()
+            .name("serve/janitor".to_string())
+            .spawn(move || loop {
+                std::thread::sleep(SLOT_PRUNE_INTERVAL_S);
+                let pruned = guard.prune(system_now_f64(), RETRY_GUARD_WINDOW_S);
+                if pruned > 0 {
+                    eprintln!("spiral serve: the janitor pruned {pruned} expired run slot(s)");
+                }
+            });
         for stream in self.listener.incoming() {
             match stream {
                 Ok(s) => {
@@ -4506,7 +4563,7 @@ fn scheduling_payload(home: &PathBuf) -> Value {
     // `load_errors` (the same collect `factory check` reports) — the
     // configuration reads honestly absent, the preview plans with the
     // inert default, never a guess.
-    let (config, validation, load_errors) =
+    let (config, validation, load_errors, fleet_caps_option) =
         match spiral_store::factory_files::load_factory(std::path::Path::new(".")) {
             Ok((factory, invariants, _version)) => {
                 let config = factory.scheduling;
@@ -4515,9 +4572,21 @@ fn scheduling_payload(home: &PathBuf) -> Value {
                 } else {
                     config.validation_errors(invariants.ceilings.retries_per_item)
                 };
-                (Some(config), validation, Vec::new())
+                // The declared fleets' concurrent-run ceilings (issue
+                // #184): the preview consults the same declarations the
+                // runner's pass does.
+                let caps: BTreeMap<String, usize> = factory
+                    .runner_fleets
+                    .iter()
+                    .filter_map(|fleet| {
+                        fleet
+                            .max_concurrent
+                            .map(|cap| (fleet.name.clone(), cap as usize))
+                    })
+                    .collect();
+                (Some(config), validation, Vec::new(), Some(caps))
             }
-            Err(load) => (None, Vec::new(), load.errors),
+            Err(load) => (None, Vec::new(), load.errors, None),
         };
     let effective = config.clone().unwrap_or_else(SchedulingConfig::default);
     // The fleet read: the same batch fetch + fold the runner's pass
@@ -4548,7 +4617,13 @@ fn scheduling_payload(home: &PathBuf) -> Value {
         .filter(|(_, view)| waiting_state(view))
         .map(|(item, view)| SchedItem::of_view(item, view))
         .collect();
-    let plan = scheduler::plan(&waiting, &fleet, &[], &effective);
+    let plan = scheduler::plan(
+        &waiting,
+        &fleet,
+        &[],
+        &effective,
+        &fleet_caps_option.clone().unwrap_or_default(),
+    );
     let fleet_rows: Vec<Value> = views
         .iter()
         .map(|(item, view)| {
@@ -5144,6 +5219,81 @@ fn session_body(request: &Request, cap: &str) -> Result<serde_json::Map<String, 
     }
 }
 
+// --------------------------------------------------------------
+// The conversation edges' shared plumbing (issue #176).
+//
+// Every /api/sessions write route — open (the run's conversation
+// starts), turn (progress), close (the conversation completes) and the
+// tool-class gate pair, confirm (the gate's placement) and action (the
+// gate's consumption) — answers through exactly these five steps: one
+// JSON sender, one (code, error, message) shaper, one `session_id`
+// field read, one locate-or-404, one append. A fix in one of these
+// reaches every edge at once; each route keeps only the fields its
+// body uniquely carries and the shape its own span answers with. The
+// codes and error names are contract (the dashboard and the contract
+// tests read them), so the shared implementations reproduce the
+// handlers' answers byte for byte.
+// --------------------------------------------------------------
+
+/// One JSON answer of a conversation edge.
+fn session_json(code: u16, value: Value) -> Vec<u8> {
+    send(
+        code,
+        value.to_string().as_bytes(),
+        "application/json; charset=utf-8",
+    )
+}
+
+/// One `(error, message)` shaped answer of a conversation edge.
+fn session_refused(code: u16, error: &str, message: String) -> Vec<u8> {
+    session_json(
+        code,
+        serde_json::json!({"error": error, "message": message}),
+    )
+}
+
+/// The route's `session_id` field read: trimmed, non-empty; the
+/// route's `bad_session` refusal otherwise, shaped like every edge's
+/// (`the {cap} body must name a session id`).
+fn session_id_field(body: &serde_json::Map<String, Value>, cap: &str) -> Result<String, Vec<u8>> {
+    let session_id = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|id| !id.is_empty());
+    match session_id {
+        Some(id) => Ok(id),
+        None => Err(session_refused(
+            400,
+            "bad_session",
+            format!("the {cap} body must name a session id"),
+        )),
+    }
+}
+
+/// The located session's (store, item, spans) triple — the shared
+/// locate-or-404 step: whatever edge names an unknown session answers
+/// the same shape with the same locate wording.
+fn session_located(
+    options: &Options,
+    session_id: &str,
+) -> Result<(TraceStore, ItemRef, Vec<Span>), Vec<u8>> {
+    locate_session(options, session_id).ok_or_else(|| {
+        session_refused(
+            404,
+            "not_found",
+            format!("no chat session {session_id} on any item's trace"),
+        )
+    })
+}
+
+/// The shared append step: one span into the located item's trace;
+/// `false` on the store's span-id duplicate — the 409 each edge maps
+/// with its own wording and error name.
+fn session_append(store: &TraceStore, span: &Span) -> bool {
+    store.append(span).is_ok()
+}
+
 /// The `X-Spiral-*`-free conversation edges' clock: now, as the span ts.
 /// The nonce is a per-edge counter — distinct session ids for opens that
 /// land inside the same clock tick (the store's dedupe and the pure
@@ -5166,13 +5316,6 @@ fn session_clock() -> (String, String) {
 /// a success appends exactly the opening span (whose id *is* the
 /// session id, so a replayed open lands on the store's dedupe).
 fn api_session_open(options: &Options, request: &Request) -> Vec<u8> {
-    let json = |code: u16, value: Value| {
-        send(
-            code,
-            value.to_string().as_bytes(),
-            "application/json; charset=utf-8",
-        )
-    };
     let body = match session_body(request, "session open") {
         Ok(body) => body,
         Err(resp) => return resp,
@@ -5183,28 +5326,23 @@ fn api_session_open(options: &Options, request: &Request) -> Vec<u8> {
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
     let Some(item_text) = item_text else {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_item",
-                "message": "the open body must name an item (owner/repo#issue)"}),
+            "bad_item",
+            "the open body must name an item (owner/repo#issue)".to_string(),
         );
     };
     let item = match ItemRef::parse(&item_text) {
         Ok(item) => item,
-        Err(e) => {
-            return json(
-                400,
-                serde_json::json!({"error": "bad_item", "message": format!("{item_text}: {e}")}),
-            )
-        }
+        Err(e) => return session_refused(400, "bad_item", format!("{item_text}: {e}")),
     };
     let parent_run = match body.get("parent_run").and_then(Value::as_u64) {
         Some(run) => run,
         None => {
-            return json(
+            return session_refused(
                 400,
-                serde_json::json!({"error": "bad_run",
-                    "message": "the open body must name the parent run the session talks about"}),
+                "bad_run",
+                "the open body must name the parent run the session talks about".to_string(),
             )
         }
     };
@@ -5212,36 +5350,33 @@ fn api_session_open(options: &Options, request: &Request) -> Vec<u8> {
     let store = match TraceStore::open(&home) {
         Ok(store) => store,
         Err(e) => {
-            return json(
-                500,
-                serde_json::json!({"error": "trace_store", "message": format!("trace store: {e}")}),
-            )
+            return session_refused(500, "trace_store", format!("trace store: {e}"));
         }
     };
     let trace = store.read_item(&item);
     let (ts, nonce) = session_clock();
     match spiral_core::chat::open_session(&trace.spans, &item, parent_run, &ts, &nonce, "spiral") {
-        Ok(opened) => match store.append(&opened.span) {
-            Ok(_) => json(
-                200,
-                serde_json::json!({"ok": true, "session": session_json_value(&opened.session)}),
-            ),
-            Err(_) => json(
-                409,
-                serde_json::json!({"error": "duplicate_session",
-                    "message": "the opening span was already recorded"}),
-            ),
-        },
+        Ok(opened) => {
+            if session_append(&store, &opened.span) {
+                session_json(
+                    200,
+                    serde_json::json!({"ok": true, "session": session_json_value(&opened.session)}),
+                )
+            } else {
+                session_refused(
+                    409,
+                    "duplicate_session",
+                    "the opening span was already recorded".to_string(),
+                )
+            }
+        }
         Err(e) => {
             let (code, error) = match &e {
                 spiral_core::chat::OpenError::ParentRunUnknown { .. } => (404, "unknown_run"),
                 spiral_core::chat::OpenError::RunInFlight { .. } => (409, "run_in_flight"),
                 spiral_core::chat::OpenError::Duplicate { .. } => (409, "duplicate_session"),
             };
-            json(
-                code,
-                serde_json::json!({"error": error, "message": e.to_string()}),
-            )
+            session_refused(code, error, e.to_string())
         }
     }
 }
@@ -5249,28 +5384,13 @@ fn api_session_open(options: &Options, request: &Request) -> Vec<u8> {
 /// `POST /api/sessions/turn` (issue #149): append one conversational
 /// exchange to an open session. Body: `{"session_id", "role", "text"}`.
 fn api_session_turn(options: &Options, request: &Request) -> Vec<u8> {
-    let json = |code: u16, value: Value| {
-        send(
-            code,
-            value.to_string().as_bytes(),
-            "application/json; charset=utf-8",
-        )
-    };
     let body = match session_body(request, "session turn") {
         Ok(body) => body,
         Err(resp) => return resp,
     };
-    let Some(session_id) = body
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
-        .filter(|id| !id.is_empty())
-    else {
-        return json(
-            400,
-            serde_json::json!({"error": "bad_session",
-                "message": "the turn body must name a session id"}),
-        );
+    let session_id = match session_id_field(&body, "turn") {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
     let role = match body
         .get("role")
@@ -5279,10 +5399,10 @@ fn api_session_turn(options: &Options, request: &Request) -> Vec<u8> {
     {
         Some(role) => role,
         None => {
-            return json(
+            return session_refused(
                 400,
-                serde_json::json!({"error": "bad_role",
-                    "message": "the turn role must be one of user | agent"}),
+                "bad_role",
+                "the turn role must be one of user | agent".to_string(),
             )
         }
     };
@@ -5292,49 +5412,42 @@ fn api_session_turn(options: &Options, request: &Request) -> Vec<u8> {
         .unwrap_or_default()
         .to_string();
     if text.trim().is_empty() {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_text", "message": "the turn text must not be empty"}),
+            "bad_text",
+            "the turn text must not be empty".to_string(),
         );
     }
-    let json_code = |code: u16, error: &str, message: String| {
-        json(
-            code,
-            serde_json::json!({"error": error, "message": message}),
-        )
-    };
-    let Some((store, item, spans)) = locate_session(options, &session_id) else {
-        return json_code(
-            404,
-            "not_found",
-            format!("no chat session {session_id} on any item's trace"),
-        );
+    let (store, item, spans) = match session_located(options, &session_id) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
     };
     let (ts, _) = session_clock();
     let span = match spiral_core::chat::append_turn(&spans, &session_id, role, &text, &ts, "spiral")
     {
         Ok(span) => span,
         Err(spiral_core::chat::SessionError::UnknownSession(_)) => {
-            return json_code(404, "not_found", format!("no chat session {session_id}"))
+            return session_refused(404, "not_found", format!("no chat session {session_id}"))
         }
         Err(spiral_core::chat::SessionError::Closed(_)) => {
-            return json_code(
+            return session_refused(
                 409,
                 "session_closed",
                 format!("session {session_id} is closed — no turn reaches a closed session"),
             )
         }
     };
-    match store.append(&span) {
-        Ok(_) => json(
+    if session_append(&store, &span) {
+        session_json(
             200,
             serde_json::json!({"ok": true, "item": item.to_string(), "span": span.id}),
-        ),
-        Err(_) => json_code(
+        )
+    } else {
+        session_refused(
             409,
             "duplicate_turn",
             "the turn was already recorded — the store's span-id dedupe holds".to_string(),
-        ),
+        )
     }
 }
 
@@ -5342,71 +5455,48 @@ fn api_session_turn(options: &Options, request: &Request) -> Vec<u8> {
 /// tombstone span. Body: `{"session_id", "reason"}` (an empty reason is
 /// allowed; the gate refuses unknown and already-closed sessions).
 fn api_session_close(options: &Options, request: &Request) -> Vec<u8> {
-    let json = |code: u16, value: Value| {
-        send(
-            code,
-            value.to_string().as_bytes(),
-            "application/json; charset=utf-8",
-        )
-    };
     let body = match session_body(request, "session close") {
         Ok(body) => body,
         Err(resp) => return resp,
     };
-    let Some(session_id) = body
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
-        .filter(|id| !id.is_empty())
-    else {
-        return json(
-            400,
-            serde_json::json!({"error": "bad_session",
-                "message": "the close body must name a session id"}),
-        );
+    let session_id = match session_id_field(&body, "close") {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
     let reason = body
         .get("reason")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let json_code = |code: u16, error: &str, message: String| {
-        json(
-            code,
-            serde_json::json!({"error": error, "message": message}),
-        )
-    };
-    let Some((store, item, spans)) = locate_session(options, &session_id) else {
-        return json_code(
-            404,
-            "not_found",
-            format!("no chat session {session_id} on any item's trace"),
-        );
+    let (store, item, spans) = match session_located(options, &session_id) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
     };
     let (ts, _) = session_clock();
     let span = match spiral_core::chat::close_session(&spans, &session_id, &reason, &ts, "spiral") {
         Ok(span) => span,
         Err(spiral_core::chat::SessionError::UnknownSession(_)) => {
-            return json_code(404, "not_found", format!("no chat session {session_id}"))
+            return session_refused(404, "not_found", format!("no chat session {session_id}"))
         }
         Err(spiral_core::chat::SessionError::Closed(_)) => {
-            return json_code(
+            return session_refused(
                 409,
                 "session_closed",
                 format!("session {session_id} is closed — the first close stands"),
             )
         }
     };
-    match store.append(&span) {
-        Ok(_) => json(
+    if session_append(&store, &span) {
+        session_json(
             200,
             serde_json::json!({"ok": true, "item": item.to_string(), "span": span.id}),
-        ),
-        Err(_) => json_code(
+        )
+    } else {
+        session_refused(
             409,
             "duplicate_close",
             "the close was already recorded — the first close stands".to_string(),
-        ),
+        )
     }
 }
 
@@ -5435,28 +5525,13 @@ fn action_error_parts(e: &spiral_core::action_class::ActionError) -> (u16, &'sta
 /// it consumed) and it expires (a held answer releases, never
 /// deadlocks the session against its class).
 fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
-    let json = |code: u16, value: Value| {
-        send(
-            code,
-            value.to_string().as_bytes(),
-            "application/json; charset=utf-8",
-        )
-    };
     let body = match session_body(request, "session confirm") {
         Ok(body) => body,
         Err(resp) => return resp,
     };
-    let Some(session_id) = body
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
-        .filter(|id| !id.is_empty())
-    else {
-        return json(
-            400,
-            serde_json::json!({"error": "bad_session",
-                "message": "the confirm body must name a session id"}),
-        );
+    let session_id = match session_id_field(&body, "confirm") {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
     let Some(tool) = body
         .get("tool")
@@ -5464,10 +5539,10 @@ fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
         .map(|text| text.trim().to_string())
         .filter(|tool| !tool.is_empty())
     else {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_tool",
-                "message": "the confirm body must name a tool"}),
+            "bad_tool",
+            "the confirm body must name a tool".to_string(),
         );
     };
     let ttl = body
@@ -5475,18 +5550,9 @@ fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
         .and_then(Value::as_i64)
         .unwrap_or(spiral_core::action_class::GATE_TTL_SECONDS)
         .clamp(1, 86_400);
-    let json_code = |code: u16, error: &str, message: String| {
-        json(
-            code,
-            serde_json::json!({"error": error, "message": message}),
-        )
-    };
-    let Some((store, item, spans)) = locate_session(options, &session_id) else {
-        return json_code(
-            404,
-            "not_found",
-            format!("no chat session {session_id} on any item's trace"),
-        );
+    let (store, item, spans) = match session_located(options, &session_id) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
     };
     // Now and now + ttl from one instant, and the per-edge nonce (the
     // open edge's convention): distinct ids for confirmations that
@@ -5510,13 +5576,13 @@ fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
         Ok(span) => span,
         Err(e) => {
             let (code, error, message) = action_error_parts(&e);
-            return json_code(code, error, message);
+            return session_refused(code, error, message);
         }
     };
     let class = span.attrs.get("class").cloned();
     let token = span.attrs.get("token").cloned();
-    match store.append(&span) {
-        Ok(_) => json(
+    if session_append(&store, &span) {
+        session_json(
             200,
             serde_json::json!({
                 "ok": true,
@@ -5529,12 +5595,13 @@ fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
                     "expires_at": expires,
                 },
             }),
-        ),
-        Err(_) => json_code(
+        )
+    } else {
+        session_refused(
             409,
             "duplicate_confirmation",
             "the confirmation was already recorded — the first gate stands".to_string(),
-        ),
+        )
     }
 }
 
@@ -5547,28 +5614,13 @@ fn api_session_confirm(options: &Options, request: &Request) -> Vec<u8> {
 /// replays the original receipt, with a different hash it is a
 /// conflicting reuse, refused.
 fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
-    let json = |code: u16, value: Value| {
-        send(
-            code,
-            value.to_string().as_bytes(),
-            "application/json; charset=utf-8",
-        )
-    };
     let body = match session_body(request, "session action") {
         Ok(body) => body,
         Err(resp) => return resp,
     };
-    let Some(session_id) = body
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(|text| text.trim().to_string())
-        .filter(|id| !id.is_empty())
-    else {
-        return json(
-            400,
-            serde_json::json!({"error": "bad_session",
-                "message": "the action body must name a session id"}),
-        );
+    let session_id = match session_id_field(&body, "action") {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
     let Some(tool) = body
         .get("tool")
@@ -5576,10 +5628,10 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
         .map(|text| text.trim().to_string())
         .filter(|tool| !tool.is_empty())
     else {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_tool",
-                "message": "the action body must name a tool"}),
+            "bad_tool",
+            "the action body must name a tool".to_string(),
         );
     };
     let Some(request_id) = body
@@ -5588,10 +5640,10 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
         .map(|text| text.trim().to_string())
         .filter(|id| !id.is_empty())
     else {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_request_id",
-                "message": "the action body must carry the request's idempotency id"}),
+            "bad_request_id",
+            "the action body must carry the request's idempotency id".to_string(),
         );
     };
     // A spelled claimed class must parse: a typo'd class is a bad
@@ -5599,25 +5651,16 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
     let claimed_text = body.get("claimed").and_then(Value::as_str);
     let claimed = claimed_text.and_then(spiral_core::action_class::ActionClass::parse);
     if claimed_text.is_some() && claimed.is_none() {
-        return json(
+        return session_refused(
             400,
-            serde_json::json!({"error": "bad_class",
-                "message": "the claimed class must be one of read_only | propose | execute"}),
+            "bad_class",
+            "the claimed class must be one of read_only | propose | execute".to_string(),
         );
     }
     let payload = body.get("payload").cloned();
-    let json_code = |code: u16, error: &str, message: String| {
-        json(
-            code,
-            serde_json::json!({"error": error, "message": message}),
-        )
-    };
-    let Some((store, item, spans)) = locate_session(options, &session_id) else {
-        return json_code(
-            404,
-            "not_found",
-            format!("no chat session {session_id} on any item's trace"),
-        );
+    let (store, item, spans) = match session_located(options, &session_id) {
+        Ok(triple) => triple,
+        Err(resp) => return resp,
     };
     let (ts, _) = session_clock();
     let action = spiral_core::action_class::ActionRequest {
@@ -5630,8 +5673,8 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
     match spiral_core::action_class::dispatch_action(&spans, &action, &ts, "spiral") {
         Ok(spiral_core::action_class::Dispatched::Span(span)) => {
             let class = span.attrs.get("class").cloned();
-            match store.append(&span) {
-                Ok(_) => json(
+            if session_append(&store, &span) {
+                session_json(
                     200,
                     serde_json::json!({
                         "ok": true,
@@ -5641,18 +5684,19 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
                         "class": class,
                         "request_id": request_id,
                     }),
-                ),
-                Err(_) => json_code(
+                )
+            } else {
+                session_refused(
                     409,
                     "duplicate_receipt",
                     "the receipt was already recorded — the first dispatch stands".to_string(),
-                ),
+                )
             }
         }
         Ok(spiral_core::action_class::Dispatched::Replayed { span }) => {
             let id = span.id.clone();
             let class = span.attrs.get("class").cloned();
-            json(
+            session_json(
                 200,
                 serde_json::json!({
                     "ok": true,
@@ -5666,7 +5710,7 @@ fn api_session_action(options: &Options, request: &Request) -> Vec<u8> {
         }
         Err(e) => {
             let (code, error, message) = action_error_parts(&e);
-            json_code(code, error, message)
+            session_refused(code, error, message)
         }
     }
 }
@@ -5687,6 +5731,929 @@ fn locate_session(options: &Options, session_id: &str) -> Option<(TraceStore, It
     None
 }
 
+// ------------------------------------------- per-task chat API (#187)
+
+/// What one chat record did on both edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recorded {
+    /// Fresh on the log and the trace.
+    Appended,
+    /// The log already held the entry id: nothing written.
+    Duplicate,
+}
+
+/// The per-task chat edges (issue #187): the log store, the timeline
+/// mirror and the state artifact's CAS, built once per request. The
+/// handlers parse their bodies and call in.
+struct TaskChatApi {
+    chat: ChatStore,
+    trace: TraceStore,
+    item: ItemRef,
+}
+
+impl TaskChatApi {
+    fn open(options: &Options, item: &ItemRef) -> Result<TaskChatApi, Value> {
+        let home = resolve_home(options);
+        let chat = ChatStore::open(&home)
+            .map_err(|e| serde_json::json!({"error": "chat_store", "message": format!("{e}")}))?;
+        let trace = TraceStore::open(&home)
+            .map_err(|e| serde_json::json!({"error": "trace_store", "message": format!("{e}")}))?;
+        Ok(TaskChatApi {
+            chat,
+            trace,
+            item: item.clone(),
+        })
+    }
+
+    /// The item's trace spans — the latest read every binding check and
+    /// observation takes.
+    fn spans(&self) -> Vec<Span> {
+        self.trace.read_item(&self.item).spans
+    }
+
+    /// Record one entry on both edges: the log (deduplicated by entry
+    /// id) and the item's trace (one `chat_message` span with the
+    /// fold's chat write barrier — the conversation rides the timeline
+    /// beside the run spans and never moves the work item it talks
+    /// about; the span id derives from the entry id, so a re-recorded
+    /// entry folds once).
+    fn record(&self, entry: &ChatEntry) -> Result<Recorded, Value> {
+        let status = self
+            .chat
+            .append(&self.item, entry)
+            .map_err(|e| serde_json::json!({"error": "chat_store", "message": format!("{e}")}))?;
+        self.trace
+            .append(&self.timeline_span(entry))
+            .map_err(|e| serde_json::json!({"error": "trace_store", "message": format!("{e}")}))?;
+        Ok(match status {
+            AppendStatus::Appended => Recorded::Appended,
+            AppendStatus::Duplicate => Recorded::Duplicate,
+        })
+    }
+
+    /// The timeline span of one chat entry.
+    fn timeline_span(&self, entry: &ChatEntry) -> Span {
+        let mut attrs = serde_json::Map::new();
+        if let Some(request_id) = &entry.request_id {
+            attrs.insert(ATTR_REQUEST_ID.into(), serde_json::json!(request_id));
+        }
+        if let Some(class) = &entry.class {
+            attrs.insert(ATTR_CLASS.into(), serde_json::json!(class));
+        }
+        if let Some(run) = entry.run {
+            attrs.insert(ATTR_BOUND_RUN.into(), serde_json::json!(run));
+        }
+        if let Some(question_id) = &entry.question_id {
+            attrs.insert("question_id".into(), serde_json::json!(question_id));
+        }
+        if let Some(status) = &entry.status {
+            attrs.insert("status".into(), serde_json::json!(status));
+        }
+        message_span(
+            "spiral",
+            &self.item,
+            &entry.id,
+            &entry.ts,
+            &entry.author,
+            entry.identity.as_deref(),
+            &entry.kind,
+            Some(&entry.text),
+            attrs,
+        )
+    }
+
+    /// One optimistic-concurrency mutation of the chat state (issue
+    /// #187, pitfall 3): apply against the fresh version, write it
+    /// under its expected version, and on a conflict retry once after
+    /// the reload; the second conflict is the caller's 409 — the
+    /// stale writer never silently wins.
+    fn cas<F>(&self, mut apply: F) -> Result<u64, ChatStoreError>
+    where
+        F: FnMut(&mut ChatState),
+    {
+        let mut stale = None;
+        for _ in 0..2 {
+            let mut state = self.chat.load_state(&self.item)?;
+            let expected = state.version;
+            apply(&mut state);
+            match self.chat.write_state(&self.item, expected, &state) {
+                Ok(version) => return Ok(version),
+                Err(e @ ChatStoreError::Conflict { .. }) => stale = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(stale.unwrap_or_else(|| ChatStoreError::Io("the chat state never settled".into())))
+    }
+}
+
+/// One typed ledger transition's log entry (issue #187): the shape the
+/// request/confirm/execute edges record, every field in place.
+#[allow(clippy::too_many_arguments)]
+fn lifecycle_entry(
+    item_key: &str,
+    entry_id: &str,
+    kind: &str,
+    author: &str,
+    text: &str,
+    ts: &str,
+    request_id: Option<&str>,
+    class: Option<&LifecycleClass>,
+    status: Option<&RequestStatus>,
+    run: Option<u64>,
+) -> ChatEntry {
+    ChatEntry {
+        kind: kind.to_string(),
+        request_id: request_id.map(|id| id.to_string()),
+        class: class.map(|class| class.as_str().to_string()),
+        status: status.map(|status| status.as_str().to_string()),
+        run,
+        ..ChatEntry::message(entry_id, item_key, author, None, text, ts)
+    }
+}
+
+/// The HTTP body pair of a chat-store error: a state conflict is the
+/// caller's 409 (pitfall 3), every other store failure a 500.
+fn chat_http_error(error: ChatStoreError) -> (u16, Value) {
+    match error {
+        ChatStoreError::Conflict { .. } => (409, chat_error_value(&error)),
+        _ => (500, chat_error_value(&error)),
+    }
+}
+
+/// The replay body of an already-final request: the recorded status,
+/// never a re-execution (the duplicate verdict is idempotent).
+fn replay_status(record: &spiral_core::task_chat::LifecycleRecord) -> (u16, Value) {
+    let code = match record.status {
+        RequestStatus::Pending | RequestStatus::Confirmed => 202,
+        RequestStatus::Executed | RequestStatus::Denied => 200,
+    };
+    (
+        code,
+        serde_json::json!({"ok": true, "request_id": record.request_id,
+            "class": record.class.as_str(), "status": record.status.as_str(),
+            "duplicate": true}),
+    )
+}
+
+/// The JSON shape of one chat-store error.
+fn chat_error_value(error: &ChatStoreError) -> Value {
+    serde_json::json!({"error": error.code(), "message": error.to_string()})
+}
+
+/// The JSON shape of one ledger record (the API's `ledger` array).
+fn chat_record_value(record: &spiral_core::task_chat::LifecycleRecord) -> Value {
+    serde_json::json!({
+        "request_id": record.request_id,
+        "action": record.action,
+        "payload_sha": record.payload_sha,
+        "class": record.class.as_str(),
+        "run": record.run,
+        "status": record.status.as_str(),
+        "created_ts": record.created_ts,
+    })
+}
+
+/// The JSON shape of one chat entry (the API's `entries` array).
+fn chat_entry_value(entry: &ChatEntry) -> Value {
+    let mut value = serde_json::json!({
+        "id": entry.id,
+        "kind": entry.kind,
+        "author": entry.author,
+        "text": entry.text,
+        "ts": entry.ts,
+    });
+    let object = value.as_object_mut().expect("an object");
+    for (key, field) in [
+        ("identity", &entry.identity),
+        ("request_id", &entry.request_id),
+        ("class", &entry.class),
+        ("status", &entry.status),
+        ("question_id", &entry.question_id),
+    ] {
+        if let Some(field) = field {
+            object.insert(key.to_string(), serde_json::json!(field));
+        }
+    }
+    if let Some(run) = entry.run {
+        object.insert("run".into(), serde_json::json!(run));
+    }
+    value
+}
+
+/// The JSON shape of one pending question (the API's `questions` array).
+fn chat_question_value(question: &PendingQuestion) -> Value {
+    serde_json::json!({
+        "question_id": question.question_id,
+        "prompt": question.prompt,
+        "asked_ts": question.asked_ts,
+        "expires_at": question.expires_at,
+        "run": question.run,
+        "fallback": question.fallback,
+    })
+}
+
+/// The per-task chat read (issue #187): `GET /api/items/{item}/chat` —
+/// the work item's conversation log (file order) plus its lifecycle
+/// state (the request ledger and the held questions). The read runs
+/// the expiry pass first, so a GET after an expiry shows the released
+/// holds and the `question_expired` system entries, never a stale hold.
+fn api_task_chat_get(options: &Options, item_text: &str) -> Vec<u8> {
+    let json = |code: u16, value: Value| {
+        send(
+            code,
+            value.to_string().as_bytes(),
+            "application/json; charset=utf-8",
+        )
+    };
+    let item = match ItemRef::parse(item_text) {
+        Ok(item) => item,
+        Err(e) => {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_item", "message": format!("{item_text}: {e}")}),
+            )
+        }
+    };
+    let api = match TaskChatApi::open(options, &item) {
+        Ok(api) => api,
+        Err(value) => return json(500, value),
+    };
+    if let Err(e) = api.chat.sync(&item, system_now_f64()) {
+        return json(500, chat_error_value(&e));
+    }
+    let entries = match api.chat.read(&item) {
+        Ok(entries) => entries,
+        Err(e) => {
+            return json(
+                500,
+                serde_json::json!({"error": "chat_store", "message": e.to_string()}),
+            )
+        }
+    };
+    let state = match api.chat.load_state(&item) {
+        Ok(state) => state,
+        Err(e) => return json(500, chat_error_value(&e)),
+    };
+    let ledger = state
+        .ledger
+        .values()
+        .map(chat_record_value)
+        .collect::<Vec<_>>();
+    json(
+        200,
+        serde_json::json!({
+            "item": item.to_string(),
+            "entries": entries.iter().map(chat_entry_value).collect::<Vec<_>>(),
+            "state": {
+                "version": state.version,
+                "ledger": ledger,
+                "questions": state.questions.iter().map(chat_question_value).collect::<Vec<_>>(),
+            },
+        }),
+    )
+}
+
+/// The per-task chat write (issue #187): `POST /api/items/{item}/chat` —
+/// one work item's conversation edge. The body's shape picks the edge:
+///
+/// - `{"text"}` — a plain conversational message; recorded in the log
+///   and mirrored on the item's trace timeline (a `chat_message` span
+///   with the fold's chat write barrier — it never moves the item).
+/// - a **typed lifecycle request** — whenever the body names
+///   `request_id` or `action` explicitly, or the text's first word is
+///   a known action verb. Classified at intake into a
+///   [`LifecycleClass`] (`observe` < `mutate` < `run_command`),
+///   content-addressed: the full payload's hash is the request id's
+///   fingerprint, a resend of the same id + payload is the duplicate
+///   verdict (idempotent, never re-executed) and the same id with a
+///   different payload is a conflict, 409. An observation executes at
+///   once; a mutation or a run command answers `202
+///   needs_confirmation` and waits for the confirm edge. A run
+///   command binds one run at intake — a terminal run (live action)
+///   or an in-flight one (resubmission) is a 409 — and the same rule
+///   revalidates against the latest spans at execution time; the
+///   enqueue-time check never stands alone.
+/// - `{"confirm_request_id", "approve"}` — the confirm edge: approve
+///   executes (a park appends the fold's real `parked` span — a
+///   confirmed chat action **is** a state move; a re-queue appends
+///   `retry_initiated`; the other run commands and mutations record
+///   their executed timeline span, the run under `bound_run`), deny
+///   records the refusal. Idempotent: an already-final request
+///   replays its recorded status, never re-executes.
+/// - `{"ask": {"prompt", "expires_in_s", "run", "fallback"}}` — the
+///   bot's question: holds one pending answer until answered or, past
+///   expiry, released by the store's expiry pass (the run resumes in
+///   the recorded fallback; a born-expired question releases on the
+///   next sync).
+/// - `{"question_id", "answer"}` — the answer edge: releases the
+///   hold, records the answer.
+///
+/// Every mutation of the thread's state names the artifact version it
+/// was cut against; a stale writer is refused (`chat_state_conflict`,
+/// 409) and retried once after the fresh reload (pitfall 3).
+///
+/// Responses: 200 recorded/executed, 202 needs_confirmation, 400 bad
+/// shape, 404 unknown reference, 409 conflict / refused binding, 413
+/// oversized body, 500 the store failed.
+fn api_task_chat_post(options: &Options, item_text: &str, request: &Request) -> Vec<u8> {
+    let json = |code: u16, value: Value| {
+        send(
+            code,
+            value.to_string().as_bytes(),
+            "application/json; charset=utf-8",
+        )
+    };
+    if request.too_large {
+        return json(
+            413,
+            serde_json::json!({"error": "body_too_large",
+                "message": "the request body is over the chat endpoint's size cap"}),
+        );
+    }
+    let body = match serde_json::from_slice::<Value>(&request.body) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) | Err(_) => {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_body",
+                    "message": "the chat body must be one JSON object"}),
+            )
+        }
+    };
+    let item = match ItemRef::parse(item_text) {
+        Ok(item) => item,
+        Err(e) => {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_item", "message": format!("{item_text}: {e}")}),
+            )
+        }
+    };
+    let item_key = item.to_string();
+    let api = match TaskChatApi::open(options, &item) {
+        Ok(api) => api,
+        Err(value) => return json(500, value),
+    };
+    let now = system_now_f64();
+    // The expiry pass rides every write edge too: a born-expired or
+    // stale hold releases before the new entry observes it, and the
+    // log records each release (`question_expired`) — the fallback
+    // resumes, never a deadlock (pitfall 4).
+    if let Err(e) = api.chat.sync(&item, now) {
+        return json(500, chat_error_value(&e));
+    }
+    let (ts, nonce) = session_clock();
+    let author = body
+        .get("author")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().chars().take(200).collect::<String>())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "human".to_string());
+    let identity = body
+        .get("identity")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().chars().take(200).collect::<String>())
+        .filter(|text| !text.is_empty());
+
+    // ------------------------------------------------------- question ask
+    if let Some(ask) = body.get("ask") {
+        let Some(prompt) = ask
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+        else {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_ask",
+                    "message": "the ask must carry a non-empty prompt"}),
+            );
+        };
+        let expires_in_s = ask
+            .get("expires_in_s")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let run = ask.get("run").and_then(Value::as_u64);
+        let fallback = ask
+            .get("fallback")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| "continue".to_string());
+        let question_id = message_entry_id(&item_key, "spiral", "question", &prompt, &ts, &nonce);
+        let question = PendingQuestion {
+            question_id: question_id.clone(),
+            prompt: prompt.clone(),
+            asked_ts: ts.clone(),
+            expires_at: now + expires_in_s,
+            run,
+            fallback: fallback.clone(),
+        };
+        // The log entry rides first (the log is the conversation's
+        // truth), the hold follows; on a store error the re-send lands
+        // on the same entry id (Duplicate) and re-applies the hold —
+        // deterministic either way.
+        let entry = ChatEntry {
+            kind: "question".to_string(),
+            question_id: Some(question_id.clone()),
+            run,
+            ..ChatEntry::message(
+                &question_id,
+                &item_key,
+                spiral_core::chat::SOURCE,
+                None,
+                &prompt,
+                &ts,
+            )
+        };
+        if let Err(value) = api.record(&entry) {
+            return json(500, value);
+        }
+        let held = question.clone();
+        if let Err(e) = api.cas(move |state| state.questions.push(held.clone())) {
+            return json(
+                409,
+                serde_json::json!({"error": "chat_state_conflict",
+                    "message": e.to_string()}),
+            );
+        }
+        return json(
+            200,
+            serde_json::json!({"ok": true, "item": item_key,
+                "question_id": question_id, "expires_at": question.expires_at,
+                "fallback": fallback, "run": run}),
+        );
+    }
+
+    // ---------------------------------------------------- question answer
+    if let Some(answer) = body.get("answer").and_then(Value::as_str) {
+        let Some(question_id) = body
+            .get("question_id")
+            .and_then(Value::as_str)
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+        else {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_answer",
+                    "message": "the answer must name the question it answers"}),
+            );
+        };
+        let state = match api.chat.load_state(&item) {
+            Ok(state) => state,
+            Err(e) => return json(500, chat_error_value(&e)),
+        };
+        if !state
+            .questions
+            .iter()
+            .any(|question| question.question_id == question_id)
+        {
+            return json(
+                404,
+                serde_json::json!({"error": "unknown_question",
+                    "message": format!("no pending question {question_id}")}),
+            );
+        }
+        let answer = answer.trim().to_string();
+        let entry_id = message_entry_id(&item_key, &author, "answer", &answer, &ts, &nonce);
+        let entry = ChatEntry {
+            kind: "answer".to_string(),
+            question_id: Some(question_id.clone()),
+            ..ChatEntry::message(
+                &entry_id,
+                &item_key,
+                &author,
+                identity.as_deref(),
+                &answer,
+                &ts,
+            )
+        };
+        let held = question_id.clone();
+        if let Err(e) = api.cas(move |state| {
+            state
+                .questions
+                .retain(|question| question.question_id != held)
+        }) {
+            return json(409, chat_error_value(&e));
+        }
+        if let Err(value) = api.record(&entry) {
+            return json(500, value);
+        }
+        return json(
+            200,
+            serde_json::json!({"ok": true, "item": item_key,
+                "question_id": question_id, "answer": answer}),
+        );
+    }
+
+    // --------------------------------------------------------- confirm edge
+    if let Some(request_id) = body
+        .get("confirm_request_id")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+    {
+        let approve = match body.get("approve") {
+            Some(Value::Bool(approve)) => *approve,
+            _ => {
+                return json(
+                    400,
+                    serde_json::json!({"error": "bad_approve",
+                        "message": "the confirm body must carry an explicit \"approve\" boolean"}),
+                )
+            }
+        };
+        return match confirm_request(
+            &api,
+            &request_id,
+            approve,
+            &author,
+            identity.as_deref(),
+            now,
+        ) {
+            Ok(value) => json(200, value),
+            Err((code, value)) => json(code, value),
+        };
+    }
+
+    // ------------------------------------------------ message / new request
+    let Some(text) = body
+        .get("text")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+    else {
+        return json(
+            400,
+            serde_json::json!({"error": "bad_text",
+                "message": "the chat body must carry a non-empty \"text\" (or ask, answer, confirm)"}),
+        );
+    };
+    let action = body
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let named_request_id = body
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    // A body names a typed request when it carries `request_id` or
+    // `action` explicitly, or when the text's first word is a known
+    // action verb. A plain conversational message just records.
+    let typed = named_request_id.is_some()
+        || action.is_some()
+        || spiral_core::task_chat::names_action(&text);
+    if !typed {
+        let entry_id = message_entry_id(&item_key, &author, "message", &text, &ts, &nonce);
+        let entry = ChatEntry::message(
+            &entry_id,
+            &item_key,
+            &author,
+            identity.as_deref(),
+            &text,
+            &ts,
+        );
+        return match api.record(&entry) {
+            Ok(Recorded::Appended) => json(
+                200,
+                serde_json::json!({"ok": true, "item": item_key, "entry_id": entry_id}),
+            ),
+            Ok(Recorded::Duplicate) => json(
+                200,
+                serde_json::json!({"ok": true, "item": item_key, "entry_id": entry_id,
+                    "duplicate": true}),
+            ),
+            Err(value) => json(500, value),
+        };
+    }
+    // The typed request: classify at intake, bind (a run command),
+    // ledger under CAS, policy-route.
+    let action_text = action.unwrap_or_else(|| text.clone());
+    let request_id = named_request_id.unwrap_or_else(|| {
+        derived_request_id(
+            &item_key,
+            &serde_json::json!({"action": action_text, "text": text}),
+        )
+    });
+    let class = classify_action(&action_text);
+    // The bound run: the body's explicit `run` field, else the run
+    // number the action text targets ("cancel run 7").
+    let run = body
+        .get("run")
+        .and_then(Value::as_u64)
+        .or_else(|| spiral_core::task_chat::target_run(&action_text));
+    // The intake binding (pitfall 5's first leg): a run-affecting
+    // command names one run, and the named run must sit at the right
+    // lifecycle point. The refusal is a conflict, and nothing is
+    // recorded — an unbinding request never enters the ledger.
+    if class == LifecycleClass::RunCommand {
+        let mode = binding_mode(&action_verb(&action_text).unwrap_or_default());
+        if let Err(refusal) = bind(&api.spans(), run, mode) {
+            return json(
+                409,
+                serde_json::json!({"error": refusal.code(), "message": refusal.to_string()}),
+            );
+        }
+    }
+    // The ledger intake (pitfall 2): the payload hash decides between
+    // a new request, a duplicate (idempotent, never re-executed) and
+    // a same-id different-payload conflict. The CAS retries once; a
+    // surviving conflict is the 409 the caller retries from.
+    let payload = serde_json::json!({"action": action_text, "text": text, "run": run});
+    let mut verdict: Option<Intake> = None;
+    if let Err(e) = api.cas(|state| {
+        let intake = intake_request(
+            &mut state.ledger,
+            &request_id,
+            &action_text,
+            Some(&payload),
+            run,
+            &ts,
+        );
+        verdict = Some(intake);
+    }) {
+        return json(400, chat_error_value(&e));
+    }
+    let intake = verdict.expect("the intake closure ran against the artifact's every version");
+    let record = match intake {
+        Intake::Conflict {
+            recorded_sha,
+            payload_sha,
+        } => {
+            return json(
+                409,
+                serde_json::json!({"error": "request_conflict",
+                    "message": format!(
+                        "request {request_id} already carries a different payload \
+                         ({recorded_sha} != {payload_sha})"),
+                }),
+            );
+        }
+        Intake::Duplicate(record) => {
+            let (code, value) = replay_status(&record);
+            return json(code, value);
+        }
+        Intake::New(record) => record,
+    };
+    // The policy route: an observation executes at once; a mutation
+    // and a run command wait for the confirm edge.
+    let policy = Policy::default();
+    if policy.needs_confirmation(record.class) {
+        let entry = lifecycle_entry(
+            &item_key,
+            &request_entry_id(&request_id, "requested"),
+            "request",
+            &author,
+            &action_text,
+            &ts,
+            Some(&request_id),
+            Some(&record.class),
+            Some(&RequestStatus::Pending),
+            run,
+        );
+        if let Err(value) = api.record(&entry) {
+            return json(500, value);
+        }
+        return json(
+            202,
+            serde_json::json!({"ok": true, "item": item_key, "request_id": request_id,
+                "class": record.class.as_str(), "status": "needs_confirmation",
+                "run": run}),
+        );
+    }
+    // An observation: the deterministic read-only reply, the ledger to
+    // Executed, the executed entry on the log and the timeline.
+    let entry = lifecycle_entry(
+        &item_key,
+        &request_entry_id(&request_id, "executed"),
+        "executed",
+        &author,
+        &spiral_core::task_chat::observe_reply(&api.spans()),
+        &ts,
+        Some(&request_id),
+        Some(&record.class),
+        Some(&RequestStatus::Executed),
+        run,
+    );
+    if let Err(e) = api.cas(|state| {
+        if let Some(record) = state.ledger.get_mut(&request_id) {
+            record.status = RequestStatus::Executed;
+        }
+    }) {
+        return json(400, chat_error_value(&e));
+    }
+    if let Err(value) = api.record(&entry) {
+        return json(500, value);
+    }
+    json(
+        200,
+        serde_json::json!({"ok": true, "item": item_key, "request_id": request_id,
+            "class": record.class.as_str(), "status": "executed",
+            "reply": entry.text}),
+    )
+}
+
+/// The confirm edge (issue #187): approve executes the recorded action
+/// (a live action or resubmission after the execution-time
+/// revalidation against the latest spans), deny records the refusal.
+/// Idempotent: an already-final request replays its recorded status,
+/// never re-executes.
+fn confirm_request(
+    api: &TaskChatApi,
+    request_id: &str,
+    approve: bool,
+    approver: &str,
+    identity: Option<&str>,
+    now: f64,
+) -> Result<Value, (u16, Value)> {
+    let item = &api.item;
+    let item_key = item.to_string();
+    let (ts, _) = session_clock();
+    let state = api
+        .chat
+        .load_state(item)
+        .map_err(|e| (500, chat_error_value(&e)))?;
+    let Some(record) = state.ledger.get(request_id).cloned() else {
+        return Err((
+            404,
+            serde_json::json!({"error": "unknown_request",
+                "message": format!("no request {request_id} in this thread's ledger")}),
+        ));
+    };
+    // An already-final request replays; the verdict never changes.
+    if matches!(
+        record.status,
+        RequestStatus::Executed | RequestStatus::Denied
+    ) {
+        let (_, value) = replay_status(&record);
+        return Ok(value);
+    }
+    Ok(if !approve {
+        // The denial is a record, not an execution: the ledger to
+        // Denied, the confirmation entry on the log and the timeline.
+        let denied = request_id.to_string();
+        api.cas(move |state| {
+            if let Some(record) = state.ledger.get_mut(&denied) {
+                record.status = RequestStatus::Denied;
+            }
+        })
+        .map_err(chat_http_error)?;
+        let entry = ChatEntry {
+            request_id: Some(request_id.to_string()),
+            class: Some(record.class.as_str().to_string()),
+            status: Some(RequestStatus::Denied.as_str().to_string()),
+            ..ChatEntry::message(
+                &request_entry_id(request_id, "denied"),
+                &item_key,
+                approver,
+                identity,
+                "denied",
+                &ts,
+            )
+        };
+        api.record(&entry).map_err(|value| (500, value))?;
+        serde_json::json!({"ok": true, "item": item_key, "request_id": request_id,
+            "status": "denied"})
+    } else {
+        // The execution: the effective class is the recorded one only
+        // ever raised (pitfall 1), the run command revalidates its
+        // binding against the latest spans (pitfall 5), the run
+        // commands that move state append the fold's real kinds.
+        let action_text = record.action.clone();
+        let verb = action_verb(&action_text).unwrap_or_default();
+        let class = raise_class(record.class, &action_text);
+        let run = record.run;
+        if class == LifecycleClass::RunCommand {
+            let Some(run) = run else {
+                return Err((
+                    409,
+                    serde_json::json!({"error": "binding_missing_run",
+                        "message": "the run-affecting command names no run to act on"}),
+                ));
+            };
+            let mode = binding_mode(&verb);
+            if let Err(refusal) = revalidate(&api.spans(), &RunBinding { run }, mode) {
+                // The refusal is a recorded system note (the request
+                // stays pending — the run may still be alive), and the
+                // answer is the conflict the caller re-checks from.
+                let entry = lifecycle_entry(
+                    &item_key,
+                    &request_entry_id(request_id, "refused"),
+                    "system",
+                    approver,
+                    &refusal.to_string(),
+                    &ts,
+                    Some(request_id),
+                    Some(&class),
+                    Some(&RequestStatus::Pending),
+                    Some(run),
+                );
+                let _ = api.record(&entry);
+                return Err((
+                    409,
+                    serde_json::json!({"error": refusal.code(),
+                        "message": refusal.to_string(), "request_id": request_id}),
+                ));
+            }
+        }
+        // The confirmatory step: the ledger to Confirmed for the
+        // record (the execution follows in this same edge — a crash
+        // between the two replays, the status gates it).
+        let confirmed = request_id.to_string();
+        api.cas(move |state| {
+            if let Some(record) = state.ledger.get_mut(&confirmed) {
+                record.status = RequestStatus::Confirmed;
+            }
+        })
+        .map_err(chat_http_error)?;
+        // The fold's real transition spans: a confirmed park is a
+        // state move (a `parked` span — never carrying the chat
+        // barrier), a re-queue is a `retry_initiated`; the other
+        // run commands and the mutations have no fold move — the
+        // executed entry + its barrier span record them.
+        if class == LifecycleClass::RunCommand {
+            if let Some(run) = run {
+                let span_ts =
+                    spiral_core::lifecycle::iso(Some(now)).unwrap_or_else(|| now.to_string());
+                let fold_kind = match verb.as_str() {
+                    "park" => Some(("parked", serde_json::Map::new())),
+                    "retry" | "rerun" | "restart" | "requeue" => Some((
+                        spiral_core::retry::RETRY_KIND,
+                        serde_json::json!({
+                            spiral_core::retry::OF_RUN_ATTR: run,
+                        })
+                        .as_object()
+                        .cloned()
+                        .expect("an object"),
+                    )),
+                    _ => None,
+                };
+                if let Some((kind, mut fold_attrs)) = fold_kind {
+                    fold_attrs.insert(ATTR_REQUEST_ID.into(), serde_json::json!(request_id));
+                    fold_attrs.insert(ATTR_BOUND_RUN.into(), serde_json::json!(run));
+                    fold_attrs.insert("via".into(), serde_json::json!("chat"));
+                    let span = Span::new(
+                        span_id(
+                            "spiral",
+                            &format!("chat-command:{item_key}:{request_id}:{kind}"),
+                        ),
+                        span_ts,
+                        Some(item.clone()),
+                        None,
+                        Stage::Run,
+                        kind,
+                        spiral_core::chat::SOURCE,
+                        "unknown",
+                        fold_attrs,
+                    );
+                    api.trace.append(&span).map_err(|e| {
+                        (
+                            500,
+                            serde_json::json!({"error": "trace_store",
+                            "message": format!("{e}")}),
+                        )
+                    })?;
+                }
+            }
+        }
+        // The executed record: the ledger to Executed, the entry on
+        // the log and the timeline (this one always carries the chat
+        // barrier — it is the conversation's record of the action).
+        let executed = request_id.to_string();
+        api.cas(move |state| {
+            if let Some(record) = state.ledger.get_mut(&executed) {
+                record.status = RequestStatus::Executed;
+            }
+        })
+        .map_err(chat_http_error)?;
+        let reply = if class == LifecycleClass::Observe {
+            observe_reply(&api.spans())
+        } else {
+            format!("{verb}: executed")
+        };
+        let entry = ChatEntry {
+            request_id: Some(request_id.to_string()),
+            class: Some(class.as_str().to_string()),
+            status: Some(RequestStatus::Executed.as_str().to_string()),
+            run,
+            ..ChatEntry::message(
+                &request_entry_id(request_id, "executed"),
+                &item_key,
+                approver,
+                identity,
+                &reply,
+                &ts,
+            )
+        };
+        api.record(&entry).map_err(|value| (500, value))?;
+        serde_json::json!({"ok": true, "item": item_key, "request_id": request_id,
+            "class": class.as_str(), "status": "executed", "run": run,
+            "reply": reply})
+    })
+}
+
 // ------------------------------------------------- authorization middleware (#124)
 
 /// The default credential of a request that presents no credential at
@@ -5698,7 +6665,7 @@ pub const DASHBOARD_CREDENTIAL_ID: &str = "dashboard";
 /// The loopback console's scopes: every read of the shipped dashboard
 /// plus its retry button, the real-time stream, and the provenance
 /// fields the work-item cards render.
-pub const DASHBOARD_SCOPES: [&str; 29] = [
+pub const DASHBOARD_SCOPES: [&str; 31] = [
     "read:lifecycle",
     "read:workitems",
     "read:scorecards",
@@ -5751,6 +6718,11 @@ pub const DASHBOARD_SCOPES: [&str; 29] = [
     // The routes gate on the canonical flag independently of scopes.
     "read:switch",
     "write:switch",
+    // The per-task chat console (issue #187): the dashboard reads one
+    // work item's conversation and posts to it — messages, typed
+    // lifecycle requests and their confirmations.
+    "read:chat",
+    "write:chat",
     // The stage-action console (issue #188): the dashboard's stage
     // verbs move items through the catalog's guarded move and merge.
     "write:stage",
@@ -5996,6 +6968,20 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
                         field_scope: false,
                     });
                 }
+                // The per-task chat write (issue #187): one work item's
+                // conversation — a message, a typed lifecycle request,
+                // its confirmation, or a question's ask/answer. The
+                // same write resource names both the log and the run
+                // bookkeeping the write touches, item-scoped.
+                if let Some(item) = item_segment(path, "/api/items/", "/chat") {
+                    return Some(RoutePermission {
+                        action: "write",
+                        resource: "chat",
+                        item: Some(item),
+                        stream: false,
+                        field_scope: false,
+                    });
+                }
                 return None;
             }
             if method != "GET" {
@@ -6069,6 +7055,18 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
                 return Some(RoutePermission {
                     action: "read",
                     resource: "runs",
+                    item: Some(item),
+                    stream: false,
+                    field_scope: false,
+                });
+            }
+            // The per-task chat read (issue #187): one work item's
+            // conversation — the log and the thread's lifecycle state,
+            // item-scoped.
+            if let Some(item) = item_segment(path, "/api/items/", "/chat") {
+                return Some(RoutePermission {
+                    action: "read",
+                    resource: "chat",
                     item: Some(item),
                     stream: false,
                     field_scope: false,
@@ -6860,6 +7858,11 @@ fn handle_conn(mut stream: TcpStream, options: &Options, retry_guard: &RetryGuar
         } else if let Some(item) = restore_item(&path) {
             api_restore(options, retry_guard, &item, &request)
         }
+        // The per-task chat write (issue #187): one work item's
+        // conversation — message / request / confirm / ask / answer.
+        else if let Some(item) = item_segment(&path, "/api/items/", "/chat") {
+            api_task_chat_post(options, &item, &request)
+        }
         // The review decision write (issue #129): the body carries
         // the item, the store dedupes repeats by span id.
         else if path == "/api/reviews" {
@@ -7022,6 +8025,8 @@ fn handle_conn(mut stream: TcpStream, options: &Options, retry_guard: &RetryGuar
         api_item_trace(options, &item) // issue #124
     } else if let Some(item) = item_segment(&path, "/api/items/", "/failure-log") {
         api_item_failure_log(options, &item, &query) // issue #193
+    } else if let Some(item) = item_segment(&path, "/api/items/", "/chat") {
+        api_task_chat_get(options, &item) // issue #187
     } else if path == "/api/triggers" {
         api_triggers(options) // issue #131
     } else if path == "/api/batch" {

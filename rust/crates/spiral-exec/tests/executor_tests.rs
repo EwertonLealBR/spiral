@@ -187,6 +187,7 @@ const ERROR_ANSWER: &str = "I cannot answer in JSON, sorry.";
 /// The factory for the reactor-style pass tests: verify `On`.
 fn factory() -> Factory {
     Factory {
+        agent: spiral_core::factory::AgentSettings::default(),
         merge_policy: Default::default(),
         pipeline: Default::default(),
         switch: Default::default(),
@@ -258,7 +259,9 @@ fn factory() -> Factory {
         permissions: spiral_core::permissions::Permissions::default(),
         merge: None,
         diff_guard: Default::default(),
+        delivery_limits: Default::default(),
         scheduling: Default::default(),
+        governance_intake: None,
         max_simultaneous_runs: None,
         review_thresholds: None,
     }

@@ -482,6 +482,89 @@ fn test_workitems_serves_the_provenance_fields() {
     assert!(plain.get("created_by_automation").is_none());
 }
 
+/// The served work-items endpoint carries the newest park's status note
+/// (issue #186): the row the fold produced — the same words the trace
+/// store's span holds — so the dashboard reads *why* an item sits
+/// parked without re-folding raw spans. A never-parked row serialises
+/// no note at all: the field's own absence is the additive contract.
+#[test]
+fn test_workitems_serves_the_park_note() {
+    let home = tmp_path("workitems-park-note");
+    let mut options = make_options(None, None);
+    options.home = home.clone();
+    let httpd = AgentDashboard::new("127.0.0.1", 0, options).unwrap();
+    let port = httpd.listener.local_addr().unwrap().port();
+    std::thread::spawn(move || httpd.serve_forever());
+    {
+        let store = TraceStore::open(&home).unwrap();
+        for (item, ts, kind, attrs) in [
+            (
+                "masoudghanbarii/spiral#186",
+                "2026-12-10T21:00:00Z",
+                "event_seen",
+                serde_json::json!({}),
+            ),
+            (
+                "masoudghanbarii/spiral#186",
+                "2026-12-10T21:01:00Z",
+                "parked",
+                serde_json::json!({"sha": "abc123", "note": "verifier unavailable"}),
+            ),
+            (
+                "masoudghanbarii/spiral#40",
+                "2026-12-10T21:02:00Z",
+                "event_seen",
+                serde_json::json!({}),
+            ),
+            (
+                "masoudghanbarii/spiral#40",
+                "2026-12-10T21:03:00Z",
+                "parked",
+                serde_json::json!({"reason": "anti-churn-parked"}),
+            ),
+            (
+                "masoudghanbarii/spiral#39",
+                "2026-12-10T21:04:00Z",
+                "event_seen",
+                serde_json::json!({}),
+            ),
+        ] {
+            store
+                .append(&work_span(item, None, ts, kind, attrs))
+                .unwrap();
+        }
+    }
+
+    let (status, body, _) = get(port, "/api/workitems");
+    assert_eq!(status, 200);
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let items = payload["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    // The executor's park: the verifier's own park words ride the row
+    // beside the parked state.
+    let noted = items
+        .iter()
+        .find(|it| it["item"] == serde_json::json!("masoudghanbarii/spiral#186"))
+        .expect("the noted parked item");
+    assert_eq!(noted["state"], serde_json::json!("parked"));
+    assert_eq!(
+        noted["park_note"],
+        serde_json::json!("verifier unavailable")
+    );
+    // The code-only park: the stable reason names the park instead.
+    let coded = items
+        .iter()
+        .find(|it| it["item"] == serde_json::json!("masoudghanbarii/spiral#40"))
+        .expect("the coded parked item");
+    assert_eq!(coded["park_note"], serde_json::json!("anti-churn-parked"));
+    // A never-parked row carries no note at all.
+    let plain = items
+        .iter()
+        .find(|it| it["item"] == serde_json::json!("masoudghanbarii/spiral#39"))
+        .expect("the plain item");
+    assert!(plain.get("park_note").is_none());
+}
+
 // ------------------------------------------------- failure-log API (#193)
 
 /// The failed-item fixture (issue #193): one failed round whose
@@ -1919,6 +2002,55 @@ fn test_retry_refuses_double_submit_inside_the_window() {
     // slot freed, a retry is admitted again.
     assert!(guard
         .admit("masoudghanbarii/spiral#115", 1300.0, 300.0)
+        .is_none());
+}
+
+/// The guard's in-memory run slots are retained, not immortal (issue #176):
+/// a slot nobody revisits — the accepted retry whose work completed
+/// elsewhere, no release ever arriving — leaves on the next prune pass by
+/// the time fallback alone. The prune is unconditional: a full pass with
+/// nothing to remove answers zero and keeps every live slot, and the count
+/// it returns is exactly the removals.
+#[test]
+fn test_retry_guard_prunes_expired_slots_unconditionally() {
+    let guard = server::RetryGuard::new();
+    guard.admit("masoudghanbarii/spiral#115", 1000.0, 300.0); // retry
+    guard.admit("force_start:masoudghanbarii/spiral#115", 1100.0, 300.0);
+    guard.admit("archive:masoudghanbarii/spiral#115", 1200.0, 300.0);
+
+    // A tick inside every window: nothing is prunable, nothing is removed,
+    // and the prune is not gated on any count or signal.
+    assert_eq!(guard.prune(1250.0, 300.0), 0);
+    // Successive passes keep draining the abandoned slots on schedule —
+    // exactly the window edge the double-submit TTL answers.
+    assert_eq!(guard.prune(1301.0, 300.0), 1); // the 1000.0 retry slot
+    assert_eq!(guard.prune(1401.0, 300.0), 1); // the 1100.0 force-start slot
+    assert_eq!(guard.prune(1501.0, 300.0), 1); // the 1200.0 archive slot
+                                               // An empty-slot map prunes zero in place, so the janitor's schedule can
+                                               // call forever.
+    assert_eq!(guard.prune(9999.0, 300.0), 0);
+
+    // A slot admitted after the drains is live: it survives the next pass
+    // and still answers its window.
+    assert!(guard
+        .admit("masoudghanbarii/spiral#115", 1701.0, 300.0)
+        .is_none());
+    assert_eq!(
+        guard.prune(1750.0, 300.0),
+        0,
+        "the freshly admitted slot holds"
+    );
+    assert_eq!(
+        guard.admit("masoudghanbarii/spiral#115", 1751.0, 300.0),
+        Some(250.0),
+        "the admitted slot still refuses inside its window"
+    );
+    // And the refreshed slot leaves on its own schedule, not forever.
+    assert_eq!(guard.prune(2101.0, 300.0), 1);
+    // The map emptied for good: a fresh admit after the full drain is
+    // accepted, the retention left nothing behind.
+    assert!(guard
+        .admit("masoudghanbarii/spiral#115", 2102.0, 300.0)
         .is_none());
 }
 

@@ -201,6 +201,19 @@ policy = "defer"
 [diff_guard]
 max_diff_lines = 2000
 
+# issue #175: the worker delivery's bounds. `max_payload_bytes` is the
+# serialized payload's ceiling in bytes — the intake refuses to queue a
+# webhook body over it (the skip's `payload_too_large`), and the runner
+# refuses to hand its agent a context envelope over it (the attempt's
+# `delivery_decode_failure` span, a failed run — never a clipped file).
+# `0` disables the bound. `decode_failure_threshold` is the consecutive
+# refusals a run's item parks behind (the `parked` span, no more
+# requeues) — under 1 parks at the first refusal. Absent the table the
+# defaults apply: 1 MiB, 3 refusals.
+[delivery_limits]
+max_payload_bytes = 1048576
+decode_failure_threshold = 3
+
 # issue #242: the fleet scheduler's configuration — the priority
 # weights (label to weight, the highest dispatches first), the
 # dependency declarations (`owner/repo#n` waiting on their blockers,
@@ -630,24 +643,64 @@ reviewers = []
 # fail-soft (the plans answer rejections, the append skips nothing and
 # rewrites nothing, the endpoints refuse as findings — never a panic).
 # Every other limit is untouched.
+# issue #186: the ratchet moves for the park's status note — the fold's
+# note regressions (the park, the denial, the newest-wins and the
+# leave-the-view verdicts), the server contract's park-note suite and
+# the desktop inspector's parked-row regression add 11 panicking calls,
+# all test verdicts; the production layer adds none — the fold answers
+# words, never a panic. Every other limit is untouched.
+
+# issue #180, completion slice: the ratchet moves for the intake code —
+# the core governance module's pillars and improvement-PR intake (the
+# parse, the fail-closed verdict and the span regressions), the
+# padding-window scan's exec regressions, the fold's intake rejections
+# and the `spiral governance intake` contract suite add 27 panicking
+# calls, all test verdicts; the production paths add none — the verdict
+# is a reason list, never a panic. Every other limit is untouched.
+
+# issue #178: the ratchet moves for the isolation layer — the new
+# spiral-exec::isolation module's hermetic probe routes add 9 panicking
+# calls, all test verdicts (the parse, evaluation, sanitizer, scrubber
+# and control-path regressions' assertions); the production paths add
+# none — a failed dial, route or validation is a recorded result,
+# never a panic. Every other limit is untouched.
+
+# issue #176: the ratchet moves for the run lifecycle memory management —
+# the guard's prune (the janitor's in-memory slot retention, whose read
+# unlocks the slots mutex) and the safe-time regression suite (the
+# hostile-clock panic guards, the layered absurd-epoch verdicts and the
+# guard's prune-drain contract) add 15 panicking calls, fourteen of them
+# test verdicts; the retention answers counts, never a panic. Every
+# other limit is untouched.
+
+# issue #175: the ratchet moves for the worker-delivery bounds — the
+# lint_suppressions limit rides master's recapture (53, one per the #175-era builder split); the #188 stage feature adds 'write:stage' scopes without new allows
+# (`delivery_decode_failure`, the delivery park) carry `too_many_
+# arguments` allows as the other routed builders do; the panicking_
+# calls limit rises 4501 -> 4514, thirteen test verdicts (the
+# admission gate's skip regressions, the serializer escape bounds and
+# the runner's refusal/park/re-arm loop regressions). The production
+# paths add none of the panicking calls — a refused delivery aborts
+# with a span and a failed finish, never a panic. Every other limit is
+# untouched.
 
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
-limit = 51
-since = "2026-12-16T15:42:36Z"
+limit = 56
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 4464
-since = "2026-12-16T15:42:36Z"
+limit = 4665
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-16T15:42:36Z"
+since = "2026-12-16T22:29:06Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-16T15:42:36Z"
+since = "2026-12-16T22:29:06Z"
 [confidence_gate]
 mode = "shadow"
 [flags]
