@@ -577,11 +577,13 @@ fn verdict_action(sha: &str, state: StatusState) -> Action {
 const NOW: &str = "2026-12-14T00:02:00Z";
 const FACTORY: &str = "ab12cd34ef56";
 
-/// Execute one action in mode On through the real executor.
+/// Execute one action in mode On through the real executor. The
+/// dispatch rides the catalog's run context (issue #207): On mode,
+/// unscoped.
 fn exec(store: &TraceStore, gh: &FakeGitHub, action: &Action) -> Outcome {
     execute(
         action,
-        spiral_core::factory::Mode::On,
+        &spiral_core::action_catalog::RunContext::new(spiral_core::factory::Mode::On),
         store,
         gh,
         &spiral_exec::agent::FakeAgentRunner::new(),
@@ -590,6 +592,7 @@ fn exec(store: &TraceStore, gh: &FakeGitHub, action: &Action) -> Outcome {
         &[],
         NOW,
         FACTORY,
+        None,
     )
 }
 

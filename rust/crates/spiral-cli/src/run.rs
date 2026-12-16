@@ -27,6 +27,7 @@
 //! or the items cannot even be listed — do end it.
 
 use serde_json::{json, Value};
+use spiral_core::action_catalog::RunContext;
 use spiral_core::decide::{self, Action, Capability};
 use spiral_core::defects::{escaped_defect_span, issue_body, link_defects, merged_sha};
 use spiral_core::experiment::{self, Decision, Experiment, ExperimentStatus, EXPERIMENT_STARTED};
@@ -47,7 +48,7 @@ use spiral_store::health::health_urls_from_home;
 use spiral_store::ingest::ingest_daemon;
 use spiral_store::regressions::{append_regression, RegressionLine};
 use spiral_store::trace::{spiral_home, AppendStatus, TraceStore};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -295,12 +296,18 @@ pub fn run(flags: &[String]) -> i32 {
             }
         };
         let (mut done, mut shadow, mut failed) = (0u64, 0u64, 0u64);
+        let scope = factory_scope(&factory);
         for action in &actions {
             let capability = action.capability();
             let mode = effective_mode(&factory, capability, &evidence);
+            // The dispatch context (issue #207): the factory's targets
+            // in scope, the merge gate closed — no merge-class action
+            // is decided into this loop, and the catalog seals one if
+            // it ever is.
+            let run_ctx = RunContext::guarded(mode, scope.iter().cloned());
             let outcome = executor::execute(
                 action,
-                mode,
+                &run_ctx,
                 &store,
                 &gh,
                 &agent,
@@ -309,6 +316,7 @@ pub fn run(flags: &[String]) -> i32 {
                 &factory.models.chain,
                 &now,
                 &factory_version,
+                None,
             );
             // The delivery playbook's review outcomes (issue #231): a
             // verifier pass that judged is the verify stage's fresh,
@@ -360,9 +368,15 @@ pub fn run(flags: &[String]) -> i32 {
                 continue;
             }
             let mode = effective_mode(&factory, Capability::Release, &evidence);
+            // The dispatch context (issue #207): the factory's targets
+            // in scope, and the merge gate attested — the
+            // `ReleaseDecision::Ship` above is the guarded routine's
+            // verdict that the full D7 gate sequence (the merge, the
+            // soak, the review, the quiet window) is behind the publish.
+            let run_ctx = RunContext::guarded(mode, scope.iter().cloned()).with_gate_open();
             match executor::execute(
                 &action,
-                mode,
+                &run_ctx,
                 &store,
                 &gh,
                 &agent,
@@ -371,6 +385,7 @@ pub fn run(flags: &[String]) -> i32 {
                 &factory.models.chain,
                 &now,
                 &factory_version,
+                None,
             ) {
                 Outcome::Done => done += 1,
                 Outcome::Shadow => shadow += 1,
@@ -489,6 +504,14 @@ pub(crate) fn effective_mode(factory: &Factory, capability: Capability, evidence
         evidence,
         factory.promotion.after,
     )
+}
+
+/// The run's tracker scope (issue #207): the factory's target repos —
+/// the only trackers a pass's dispatches may act on. The [`RunContext`]
+/// the call sites build carries this set, so the catalog's scope check
+/// refuses any action naming an undeclared tracker before any effect.
+pub(crate) fn factory_scope(factory: &Factory) -> BTreeSet<String> {
+    factory.target.iter().map(|t| t.repo.clone()).collect()
 }
 
 /// The action history of the store: every span (sorted by `ts`, then `id`,
@@ -843,9 +866,12 @@ fn experiment_pass(
                     continue;
                 }
                 let mode = effective_mode(factory, Capability::Improve, evidence);
+                // The dispatch context (issue #207): the factory's
+                // targets in scope, the merge gate closed.
+                let run_ctx = RunContext::guarded(mode, factory_scope(factory));
                 match executor::execute(
                     &action,
-                    mode,
+                    &run_ctx,
                     store,
                     gh,
                     agent,
@@ -854,6 +880,7 @@ fn experiment_pass(
                     &factory.models.chain,
                     now,
                     factory_version,
+                    None,
                 ) {
                     Outcome::Done => {}
                     Outcome::Shadow => {} // rehearsed; the promotion evidence counts

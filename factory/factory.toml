@@ -306,6 +306,9 @@ reviewers = []
 # test_support module's guard/fresh-store/leak-assertion regressions add
 # 9 panicking calls (fixtures and verdicts only); every other limit is
 # untouched.
+# issue #207: the ratchet moves for the action catalog — the catalog's
+# dispatch-matrix regressions and the executor/endpoint tests add 27
+# panicking calls (test verdicts only); every other limit is untouched.
 # issue #152: the ratchet moves for the per-kind trace index — its
 # lookup/rebuild regressions add 4 panicking calls (test verdicts only);
 # every other limit is untouched.
@@ -505,23 +508,24 @@ reviewers = []
 # transport). Every other limit is untouched.
 
 
+
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
 limit = 41
-since = "2026-12-16T02:27:00Z"
+since = "2026-12-16T03:16:30Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 3771
-since = "2026-12-16T02:27:00Z"
+limit = 3798
+since = "2026-12-16T03:16:30Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-16T02:27:00Z"
+since = "2026-12-16T03:16:30Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-16T02:27:00Z"
+since = "2026-12-16T03:16:30Z"
 [confidence_gate]
 mode = "shadow"
 [flags]
