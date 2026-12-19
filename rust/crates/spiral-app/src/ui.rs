@@ -75,6 +75,7 @@ pub fn paint(state: &AppState, ui: &mut Ui) -> Vec<Msg> {
             Screen::WorkItems => work_items(state, ui),
             Screen::Factory => factory_screen(state, ui),
             Screen::Triggers => triggers_screen(state, ui),
+            Screen::Memory => memory_screen(state, ui),
             Screen::MergeGate => merge_gate_screen(state, ui),
             Screen::Dora => dora_screen(state, ui),
             Screen::Integrations => integrations_screen(state, ui),
@@ -1722,4 +1723,22 @@ fn status_word(status: ExperimentStatus) -> &'static str {
         ExperimentStatus::Kept => "kept",
         ExperimentStatus::Reverted => "reverted",
     }
+}
+
+/// The agent memory view (issue #342): browse the long-term memory store
+/// by repository, path scope, and category. Entries are read-only; they
+/// were extracted from prior runs and injected into future ones.
+fn memory_screen(state: &AppState, ui: &mut Ui) -> Vec<Msg> {
+    let _ = state; // Silence unused warning for now.
+
+    ui.heading("Agent Memory");
+    ui.label("Long-term knowledge from prior runs — conventions, fixes, decisions, and failure patterns.");
+
+    // TODO: Add memory query UI with repo filter, path filter, category filter.
+    // For now, this is a placeholder screen.
+    ui.separator();
+    ui.label("Memory entries are stored locally under $SPIRAL_HOME/memory/.");
+    ui.label("Use GET /api/memory?repo=owner/repo to query programmatically.");
+
+    Vec::new()
 }

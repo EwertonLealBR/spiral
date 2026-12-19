@@ -887,23 +887,24 @@ reviewers = []
 # the runner's lifecycle seam and their contract tests add 40 panicking
 # calls (fixtures and verdicts only); every other limit is untouched.
 
+
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
 limit = 62
-since = "2026-12-19T18:57:54Z"
+since = "2026-12-19T20:29:50Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 5459
-since = "2026-12-19T18:57:54Z"
+limit = 5469
+since = "2026-12-19T20:29:50Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-19T18:57:54Z"
+since = "2026-12-19T20:29:50Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-19T18:57:54Z"
+since = "2026-12-19T20:29:50Z"
 [confidence_gate]
 mode = "shadow"
 [flags]

@@ -1441,6 +1441,12 @@ pub fn commands() -> Vec<Command> {
             needs_item: false,
             needs_text: false,
         },
+        Command {
+            id: "show_memory",
+            title: "Show: agent memory",
+            needs_item: false,
+            needs_text: false,
+        },
     ]
 }
 
@@ -1544,6 +1550,9 @@ pub enum Screen {
     /// current handoff pointers, the stage and dispatch counts, and the
     /// rule-creation/deletion form the operator manages them with.
     Triggers,
+    /// The agent memory view (issue #342): query and browse the
+    /// long-term memory store by repository, path and category.
+    Memory,
     /// The merge-gate tripwire view (issue #235): the committed rule
     /// set and mode, the glob-gap warnings, and every recorded hold
     /// and observation — the observe mode's read the operator promotes
@@ -3520,6 +3529,7 @@ fn run_command(state: &mut AppState, command: Command) -> Vec<Effect> {
             "show_triggers" => show_screen(state, Screen::Triggers),
             "show_pipelines" => show_screen(state, Screen::Pipelines),
             "show_work_items" => show_screen(state, Screen::WorkItems),
+            "show_memory" => show_screen(state, Screen::Memory), // issue #342
             "show_integrations" => show_screen(state, Screen::Integrations),
             _ => Vec::new(),
         }
@@ -5803,6 +5813,7 @@ mod tests {
                 "show_triggers",
                 "show_pipelines",
                 "show_work_items",
+                "show_memory",
             ]
         );
         // Without one, only the view and upkeep commands show.
@@ -5816,7 +5827,8 @@ mod tests {
                 "show_factory",
                 "show_triggers",
                 "show_pipelines",
-                "show_work_items"
+                "show_work_items",
+                "show_memory"
             ]
         );
     }

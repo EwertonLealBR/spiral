@@ -18,6 +18,7 @@ pub mod hooks;
 pub mod ingest;
 pub mod intake_admissions;
 pub mod intake_claims;
+pub mod memory_store;
 pub mod migrate;
 pub mod notifications;
 pub mod observability_store;

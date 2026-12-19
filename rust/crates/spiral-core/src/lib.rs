@@ -62,6 +62,7 @@ pub mod intent;
 pub mod lifecycle;
 pub mod linkage;
 pub mod loop_guard;
+pub mod memory;
 pub mod merge_gate;
 pub mod merge_permissions;
 pub mod metrics;
