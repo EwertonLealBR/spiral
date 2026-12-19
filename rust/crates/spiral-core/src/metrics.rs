@@ -84,6 +84,21 @@ pub struct FleetMetrics {
     /// values gives the mean of the two middle ones (issue #36). Shipped
     /// runs without a duration are out of the median.
     pub median_duration_s: Option<f64>,
+    /// Warm allocations over the runs that recorded an allocation
+    /// (issue #328): the pool's hit rate — finished runs whose newest
+    /// sandbox rode in warm, over the finished runs that recorded a
+    /// sandbox allocation at all. A run that never had a sandbox or
+    /// predates #328 is out of both numerator and denominator — the
+    /// rate reads the runs the fleet actually sandboxed, never an
+    /// invented baseline. `null` with no recorded allocation.
+    pub pool_hit_rate: Option<f64>,
+    /// Cold allocations over the runs that recorded an allocation
+    /// (issue #328): the cold-start frequency — the complement of the
+    /// pool hit rate over the same recorded-allocation window. A
+    /// `cold` allocation is a fresh provision: the sandbox the run
+    /// waited for was made for it, not taken from the pool's
+    /// inventory. `null` with no recorded allocation.
+    pub cold_start_rate: Option<f64>,
 }
 
 /// The fleet metrics over the finished runs of `scorecards` (issue #36):
@@ -126,6 +141,11 @@ fn fleet_metrics_of(cards: &[&Scorecard]) -> FleetMetrics {
     let mut verifier_ok = 0usize;
     let mut escaped = 0usize;
     let mut durations: Vec<f64> = Vec::new();
+    // The sandbox allocation counts (issue #328): warm and cold over the
+    // finished runs that recorded an allocation — a run without one
+    // (no sandbox, or a pre-#328 trace) is out of both, never defaulted.
+    let mut warm = 0usize;
+    let mut cold = 0usize;
     for card in cards {
         match card.first_pass_ci {
             Some(true) => {
@@ -154,6 +174,15 @@ fn fleet_metrics_of(cards: &[&Scorecard]) -> FleetMetrics {
         }
         if card.outcome == Outcome::Split {
             split += 1;
+        }
+        match card.sandbox_allocation {
+            Some(crate::factory::SandboxAllocation::Warm) => warm += 1,
+            Some(crate::factory::SandboxAllocation::Cold) => cold += 1,
+            // Unknown and absent: neither the pool's hit nor a fresh
+            // provision — the run is out of the allocation window
+            // entirely (an `unknown` event is the pool saying it
+            // doesn't know, not a warm or cold reading).
+            _ => {}
         }
     }
     for card in &shipped {
@@ -185,6 +214,11 @@ fn fleet_metrics_of(cards: &[&Scorecard]) -> FleetMetrics {
         escaped_defect_rate: rate(escaped, shipped.len()),
         runs_per_shipped_item: rate(runs, shipped_items.len()),
         median_duration_s: median(&mut durations),
+        // The allocation rates over the recorded window only: warm +
+        // cold is the denominator (the `unknown` events are the pool
+        // admitting it doesn't know, and stay out of both).
+        pool_hit_rate: rate(warm, warm + cold),
+        cold_start_rate: rate(cold, warm + cold),
     }
 }
 

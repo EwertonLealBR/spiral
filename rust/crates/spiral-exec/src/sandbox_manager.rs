@@ -31,6 +31,7 @@
 use crate::audit::{AuditConfig, AuditShipper};
 use crate::sandbox::{
     sandbox_attr, sandbox_span, Provider, ResourceDefaults, SandboxError, SandboxSpec,
+    SandboxStatus,
 };
 use spiral_core::lifecycle::iso;
 use spiral_core::runner::FleetConfig;
@@ -533,6 +534,58 @@ impl LifecycleManager {
         now_epoch: f64,
     ) -> (Option<SandboxLease>, Option<SandboxError>) {
         let ttl = self.policy.ttl_for(expected_run_seconds);
+        let ts = iso(Some(now_epoch)).unwrap_or_default();
+        // The pool read first (issue #328): a sandbox the pool already
+        // holds for this item is handed out warm — no provision, no
+        // create call. The list is the pool's own inventory; a failure
+        // to read it is not a provisioning failure, it just means no
+        // warm sandbox was found this round (the create below proceeds
+        // as shipped).
+        if let Some(status) = self.pool_lookup(item, run) {
+            if status.alive() {
+                let mut warm_attrs: Vec<(&str, serde_json::Value)> = vec![
+                    ("sandbox", sandbox_attr(&status.id)),
+                    ("state", serde_json::json!(status.state)),
+                    ("ttl_seconds", serde_json::json!(ttl)),
+                    (
+                        spiral_core::factory::ATTR_SANDBOX_ALLOCATION,
+                        serde_json::json!(spiral_core::factory::SandboxAllocation::Warm),
+                    ),
+                ];
+                self.image_attrs(&mut warm_attrs);
+                self.log_scope_attr(&mut warm_attrs);
+                self.span("sandbox_created", "0", item, run, &ts, &warm_attrs);
+                let audit = self.audit.as_ref().map(|cfg| {
+                    let shipper = Arc::new(cfg.shipper_for(
+                        self.store.clone(),
+                        item,
+                        run,
+                        Some(status.id.clone()),
+                        &self.factory_version,
+                    ));
+                    if cfg.pump_thread {
+                        shipper.spawn_pump(cfg.poll_interval_s);
+                    }
+                    shipper
+                });
+                return (
+                    Some(SandboxLease {
+                        id: status.id,
+                        item: item.clone(),
+                        run,
+                        ttl_seconds: ttl,
+                        created_epoch: now_epoch,
+                        expires_epoch: now_epoch + ttl as f64,
+                        extended_seconds: 0,
+                        expired: false,
+                        audit,
+                        image: self.image.clone(),
+                        log_scope: self.log_scope.clone(),
+                    }),
+                    None,
+                );
+            }
+        }
         let spec = SandboxSpec::resources(
             self.resources.cpu,
             self.resources.memory,
@@ -543,35 +596,19 @@ impl LifecycleManager {
             self.labels(item, run),
             Self::idempotency_key(item, run, now_epoch),
         );
-        let ts = iso(Some(now_epoch)).unwrap_or_default();
         match self.provider.create(&spec) {
             Ok(status) => {
                 let mut created_attrs: Vec<(&str, serde_json::Value)> = vec![
                     ("sandbox", sandbox_attr(&status.id)),
                     ("state", serde_json::json!(status.state)),
                     ("ttl_seconds", serde_json::json!(ttl)),
+                    (
+                        spiral_core::factory::ATTR_SANDBOX_ALLOCATION,
+                        serde_json::json!(spiral_core::factory::SandboxAllocation::Cold),
+                    ),
                 ];
-                let image = self.image.clone();
-                // The image provenance (issue #197): the exact SDK
-                // version, the floating base tag and the base digest
-                // ride the sandbox's own record — the run metadata the
-                // scorecards and failure signatures attribute to.
-                if let Some(image) = &image {
-                    created_attrs
-                        .push((ATTR_IMAGE_SDK_VERSION, serde_json::json!(image.sdk_version)));
-                    created_attrs
-                        .push((ATTR_IMAGE_BASE_DIGEST, serde_json::json!(image.base_digest)));
-                    created_attrs.push((ATTR_IMAGE_BASE_TAG, serde_json::json!(image.base_tag)));
-                }
-                // The host's log scope (issue #194): the pointer a
-                // post-mortem navigates from a run to the host logs
-                // the stop is reconstructed from.
-                if let Some(scope) = &self.log_scope {
-                    created_attrs.push((
-                        spiral_core::runner_log::ATTR_LOG_SCOPE,
-                        serde_json::json!(scope),
-                    ));
-                }
+                self.image_attrs(&mut created_attrs);
+                self.log_scope_attr(&mut created_attrs);
                 self.span("sandbox_created", "0", item, run, &ts, &created_attrs);
                 // The run's audit shipper (issue #145): armed when the
                 // audit configuration rides the manager, spool-tailing
@@ -602,7 +639,7 @@ impl LifecycleManager {
                         extended_seconds: 0,
                         expired: false,
                         audit,
-                        image,
+                        image: self.image.clone(),
                         log_scope: self.log_scope.clone(),
                     }),
                     None,
@@ -612,6 +649,49 @@ impl LifecycleManager {
                 self.error_span(item, run, 0, "provision", &e, &ts);
                 (None, Some(e))
             }
+        }
+    }
+
+    /// The image provenance attrs (issue #197, factored for the warm
+    /// and cold create paths — issue #328): the exact SDK version, the
+    /// floating base tag and the base digest ride the sandbox's own
+    /// record — the run metadata the scorecards and failure signatures
+    /// attribute to.
+    fn image_attrs(&self, attrs: &mut Vec<(&str, serde_json::Value)>) {
+        if let Some(image) = &self.image {
+            attrs.push((ATTR_IMAGE_SDK_VERSION, serde_json::json!(image.sdk_version)));
+            attrs.push((ATTR_IMAGE_BASE_DIGEST, serde_json::json!(image.base_digest)));
+            attrs.push((ATTR_IMAGE_BASE_TAG, serde_json::json!(image.base_tag)));
+        }
+    }
+
+    /// The host's log scope attr (issue #194, factored for the warm and
+    /// cold create paths — issue #328): the pointer a post-mortem
+    /// navigates from a run to the host logs the stop is reconstructed
+    /// from.
+    fn log_scope_attr(&self, attrs: &mut Vec<(&str, serde_json::Value)>) {
+        if let Some(scope) = &self.log_scope {
+            attrs.push((
+                spiral_core::runner_log::ATTR_LOG_SCOPE,
+                serde_json::json!(scope),
+            ));
+        }
+    }
+
+    /// The pool read (issue #328): the first sandbox the provider's
+    /// inventory holds for this item's labels, or `None` — a list
+    /// failure is not a provisioning failure, it just means no warm
+    /// sandbox was found this round and the create path proceeds. The
+    /// labels match the run's own (`self.labels`), so a warm hit is a
+    /// sandbox already labeled for this item.
+    fn pool_lookup(&self, item: &ItemRef, run: u64) -> Option<SandboxStatus> {
+        let labels = self.labels(item, run);
+        match self.provider.list(&labels) {
+            Ok(mut found) if !found.is_empty() => {
+                found.sort_by(|a, b| a.id.cmp(&b.id));
+                found.into_iter().next()
+            }
+            _ => None,
         }
     }
 

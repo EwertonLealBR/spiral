@@ -100,6 +100,61 @@ impl fmt::Display for RunContext {
     }
 }
 
+/// How a run's sandbox was allocated (issue #328): `warm` — a sandbox
+/// the pool already held and handed out without a provision, `cold` —
+/// a sandbox provisioned for this run (a fresh create), or `unknown`
+/// — no allocation event was recorded (pre-#328 spans, a failed
+/// provision, or a run that never asked). Carried on the sandbox
+/// lifecycle spans as `attrs.sandbox_allocation`, so the mode is an
+/// explicit recorded value rather than inferred from timing or state.
+///
+/// The span attribute name the vocabulary rides under (issue #328) —
+/// one constant so the writer, the fold and the dashboard all speak
+/// the same spelling.
+pub const ATTR_SANDBOX_ALLOCATION: &str = "sandbox_allocation";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxAllocation {
+    /// A sandbox taken from the pool's warm inventory — no provision.
+    Warm,
+    /// A sandbox provisioned for this run — a cold create.
+    Cold,
+    /// No allocation event recorded — the default, so pre-#328 records
+    /// and unrecorded runs stay distinguishable from a real mode.
+    #[default]
+    Unknown,
+}
+
+impl SandboxAllocation {
+    /// The lowercase name of one allocation, or `None` — the same
+    /// vocabulary [`parse_name`] speaks.
+    pub fn name(&self) -> &'static str {
+        match self {
+            SandboxAllocation::Warm => "warm",
+            SandboxAllocation::Cold => "cold",
+            SandboxAllocation::Unknown => "unknown",
+        }
+    }
+
+    /// An allocation from its lowercase name, or `None` for any other
+    /// spelling — the vocabulary the spans speak.
+    pub fn parse_name(text: &str) -> Option<SandboxAllocation> {
+        match text {
+            "warm" => Some(SandboxAllocation::Warm),
+            "cold" => Some(SandboxAllocation::Cold),
+            "unknown" => Some(SandboxAllocation::Unknown),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SandboxAllocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// A duration-typed value (issue #185): whole seconds carried with the
 /// human spelling that declared them (`"90s"`, `"10m"`, `"1h"`). The
 /// parse accepts single and compound token sequences and whole-second

@@ -262,7 +262,9 @@ const EXPECTED: &str = r#"{
     "split_rate": 0.0,
     "escaped_defect_rate": 0.5,
     "runs_per_shipped_item": 1.5,
-    "median_duration_s": 3600.0
+    "median_duration_s": 3600.0,
+    "pool_hit_rate": null,
+    "cold_start_rate": null
 }"#;
 
 fn expected_metrics() -> Value {

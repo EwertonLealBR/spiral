@@ -1443,3 +1443,341 @@ fn the_serve_loop_parks_the_throttled_burst_and_resumes_after_the_window() {
 fn kinds_of(spans: &[spiral_core::span::Span]) -> Vec<String> {
     spans.iter().map(|span| span.kind.clone()).collect()
 }
+
+// ------------------------------------------------ sandbox allocation (#328)
+
+/// Pitfall 1 — the two modes are **distinguishable**: a warm hand-out
+/// (the pool's inventory already held a sandbox for the item) and a
+/// cold provision (the pool was empty) stamp different
+/// `sandbox_allocation` values on their `sandbox_created` spans, and
+/// the warm path never calls create. The mode is the manager's own
+/// recorded fact — never inferred from timing or state after the fact.
+#[test]
+fn a_warm_handout_and_a_cold_provision_are_distinguishable_on_the_spans() {
+    let item = item();
+    let now = 1_765_000_000.0;
+
+    // The warm run: the pool's inventory already holds a running
+    // sandbox for the item's labels — the begin hands it out with no
+    // create call at all.
+    let warm_fake = Arc::new(
+        FakeProvider::new()
+            .with_list(vec![Ok(vec![alive_status("sb-warm")])])
+            .with_create_fallback("sb-unused"),
+    );
+    let warm_store = store("alloc-warm");
+    let warm_manager = LifecycleManager::new(
+        Box::new(warm_fake.clone()),
+        TtlPolicy::default(),
+        ResourceDefaults {
+            cpu: 2,
+            memory: 4096,
+            disk: 20,
+        },
+        warm_store.clone(),
+        "test-factory",
+    );
+    let Some(warm_lease) = warm_manager.begin(&item, 1, 600, now) else {
+        panic!("the pool's sandbox is handed out");
+    };
+    assert_eq!(warm_lease.id, "sb-warm");
+    let warm_spans = warm_store.read_item(&item).spans;
+    let warm_created = warm_spans
+        .iter()
+        .find(|span| span.kind == "sandbox_created")
+        .expect("the hand-out records the created span");
+    assert_eq!(
+        warm_created
+            .attrs
+            .get(spiral_core::factory::ATTR_SANDBOX_ALLOCATION)
+            .and_then(|v| v.as_str()),
+        Some("warm"),
+        "the pool's own hand-out is stamped warm"
+    );
+    assert!(
+        !warm_fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("create:")),
+        "a warm hand-out never provisions: {:?}",
+        warm_fake.calls()
+    );
+    assert!(
+        warm_fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("list:")),
+        "the pool is read first: {:?}",
+        warm_fake.calls()
+    );
+
+    // The cold run: the pool's inventory is empty — the begin
+    // provisions and stamps the create cold.
+    let cold_fake = Arc::new(FakeProvider::new().with_create_fallback("sb-cold"));
+    let cold_store = store("alloc-cold");
+    let cold_manager = LifecycleManager::new(
+        Box::new(cold_fake.clone()),
+        TtlPolicy::default(),
+        ResourceDefaults {
+            cpu: 2,
+            memory: 4096,
+            disk: 20,
+        },
+        cold_store.clone(),
+        "test-factory",
+    );
+    let Some(cold_lease) = cold_manager.begin(&item, 2, 600, now) else {
+        panic!("the fallback provisions");
+    };
+    assert_eq!(cold_lease.id, "sb-cold-1");
+    let cold_spans = cold_store.read_item(&item).spans;
+    let cold_created = cold_spans
+        .iter()
+        .find(|span| span.kind == "sandbox_created")
+        .expect("the provision records the created span");
+    assert_eq!(
+        cold_created
+            .attrs
+            .get(spiral_core::factory::ATTR_SANDBOX_ALLOCATION)
+            .and_then(|v| v.as_str()),
+        Some("cold"),
+        "a fresh provision is stamped cold"
+    );
+    assert!(
+        cold_fake
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("create:")),
+        "the empty pool provisions"
+    );
+
+    // The two spans never agree: the warm run's record says warm, the
+    // cold run's says cold — the pitfall a timing inference would fall
+    // into is exactly what the recorded attribute rules out.
+    assert_ne!(
+        warm_created
+            .attrs
+            .get(spiral_core::factory::ATTR_SANDBOX_ALLOCATION)
+            .and_then(|v| v.as_str()),
+        cold_created
+            .attrs
+            .get(spiral_core::factory::ATTR_SANDBOX_ALLOCATION)
+            .and_then(|v| v.as_str()),
+    );
+}
+
+/// Pitfall 2 — the mode is **event-driven**: the value rides the
+/// manager's own `sandbox_created` span (the pool's event at hand-out
+/// time), and a reader — the state fold — picks it up from that span's
+/// attrs alone. Nothing polls the provider, and no timestamp or state
+/// string is reinterpreted after the fact.
+#[test]
+fn the_allocation_mode_rides_the_event_span_not_a_polled_reading() {
+    let item = item();
+    let now = 1_765_000_000.0;
+
+    // One warm hand-out recorded, then nothing: the fake's inventory
+    // is not re-read, the provider is never asked again after the
+    // hand-out, and the fold reads the mode off the span.
+    let fake = Arc::new(
+        FakeProvider::new()
+            .with_list(vec![Ok(vec![alive_status("sb-warm")])])
+            .with_create_fallback("sb-unused"),
+    );
+    let trace = store("alloc-event");
+    let manager = LifecycleManager::new(
+        Box::new(fake.clone()),
+        TtlPolicy::default(),
+        ResourceDefaults {
+            cpu: 2,
+            memory: 4096,
+            disk: 20,
+        },
+        trace.clone(),
+        "test-factory",
+    );
+    let Some(lease) = manager.begin(&item, 1, 600, now) else {
+        panic!("the pool's sandbox is handed out");
+    };
+    let calls_after_begin = fake.calls().len();
+
+    // The fold over the stored spans carries the mode — the same
+    // reader the dashboard's item timeline rides.
+    let spans = trace.read_item(&item).spans;
+    let mut by_item = std::collections::BTreeMap::new();
+    by_item.insert(item.clone(), spans.clone());
+    let views = spiral_core::state::fold_batch(&by_item);
+    let view = &views[&item];
+    assert_eq!(
+        view.sandbox_allocation,
+        Some(spiral_core::factory::SandboxAllocation::Warm),
+        "the fold reads the mode off the event span"
+    );
+
+    // The manager is done with the pool: no further *list* call happens
+    // between the hand-out and the read (the provider is not polled).
+    let teardown_ts = now + 60.0;
+    manager.teardown(lease, "success", teardown_ts);
+    let calls_after_teardown = fake.calls();
+    assert!(
+        !calls_after_teardown[calls_after_begin..]
+            .iter()
+            .any(|call| call.starts_with("list:")),
+        "teardown never re-reads the pool: {:?}",
+        calls_after_teardown
+    );
+
+    // A second begin after the pool emptied stamps cold — the mode is
+    // decided per event, from the provider's answer at that moment,
+    // never carried over from the previous run's reading.
+    let empty = Arc::new(FakeProvider::new().with_create_fallback("sb-next"));
+    let trace2 = store("alloc-event-2");
+    let manager2 = LifecycleManager::new(
+        Box::new(empty.clone()),
+        TtlPolicy::default(),
+        ResourceDefaults {
+            cpu: 2,
+            memory: 4096,
+            disk: 20,
+        },
+        trace2.clone(),
+        "test-factory",
+    );
+    let Some(_lease2) = manager2.begin(&item, 2, 600, now + 120.0) else {
+        panic!("the empty pool provisions");
+    };
+    let spans2 = trace2.read_item(&item).spans;
+    let mut by_item2 = std::collections::BTreeMap::new();
+    by_item2.insert(item.clone(), spans2);
+    let views2 = spiral_core::state::fold_batch(&by_item2);
+    assert_eq!(
+        views2[&item].sandbox_allocation,
+        Some(spiral_core::factory::SandboxAllocation::Cold),
+        "the second event decides the second run's mode"
+    );
+}
+
+/// Pitfall 3 — a **missing or unparseable mode stays unknown**: a span
+/// without the attribute (a pre-#328 trace, or a sandbox-less run)
+/// leaves the item without an allocation — the view and the scorecard
+/// never default to warm or cold. An unparseable value keeps the last
+/// carried mode rather than inventing one.
+#[test]
+fn a_missing_or_unparseable_allocation_never_invents_a_mode() {
+    let item = item();
+
+    // A pre-#328 span: a sandbox_created with no allocation attribute.
+    let pre328 = spiral_exec::sandbox::sandbox_span(
+        "sandbox_created",
+        "0",
+        "2026-12-01T10:00:00Z",
+        Some(&item),
+        Some(1),
+        &[("sandbox", json!("sb-old"))],
+        "test-factory",
+    );
+    let mut by_item = std::collections::BTreeMap::new();
+    by_item.insert(item.clone(), vec![pre328]);
+    let views = spiral_core::state::fold_batch(&by_item);
+    assert_eq!(
+        views[&item].sandbox_allocation, None,
+        "a span without the attribute leaves the view silent"
+    );
+
+    // An unparseable value keeps the last-carried mode: warm first,
+    // then a garbage stamp — the view still reads warm, never `None`
+    // and never a guess.
+    let warm = spiral_exec::sandbox::sandbox_span(
+        "sandbox_created",
+        "0",
+        "2026-12-01T10:00:00Z",
+        Some(&item),
+        Some(1),
+        &[
+            ("sandbox", json!("sb-warm")),
+            (spiral_core::factory::ATTR_SANDBOX_ALLOCATION, json!("warm")),
+        ],
+        "test-factory",
+    );
+    let garbage = spiral_exec::sandbox::sandbox_span(
+        "sandbox_extended",
+        "1",
+        "2026-12-01T10:01:00Z",
+        Some(&item),
+        Some(1),
+        &[
+            ("sandbox", json!("sb-warm")),
+            (
+                spiral_core::factory::ATTR_SANDBOX_ALLOCATION,
+                json!("not-a-mode"),
+            ),
+        ],
+        "test-factory",
+    );
+    let mut by_item = std::collections::BTreeMap::new();
+    by_item.insert(item.clone(), vec![warm, garbage]);
+    let views = spiral_core::state::fold_batch(&by_item);
+    assert_eq!(
+        views[&item].sandbox_allocation,
+        Some(spiral_core::factory::SandboxAllocation::Warm),
+        "an unparseable stamp keeps the last-carried mode"
+    );
+
+    // The scorecard never invents one either: a run whose spans carry
+    // no sandbox event scores `None` (older cards deserialize
+    // unchanged), and a warm event scores warm.
+    let started = spiral_exec::sandbox::sandbox_span(
+        "run_started",
+        "0",
+        "2026-12-01T10:00:00Z",
+        Some(&item),
+        Some(1),
+        &[],
+        "test-factory",
+    );
+    let cards = spiral_core::scorecard::scorecards(&[started]);
+    assert_eq!(
+        cards[0].sandbox_allocation, None,
+        "a run with no sandbox spans scores no allocation"
+    );
+
+    let warm_span = spiral_exec::sandbox::sandbox_span(
+        "sandbox_created",
+        "0",
+        "2026-12-01T10:00:05Z",
+        Some(&item),
+        Some(1),
+        &[
+            ("sandbox", json!("sb-warm")),
+            (spiral_core::factory::ATTR_SANDBOX_ALLOCATION, json!("warm")),
+        ],
+        "test-factory",
+    );
+    let finished = spiral_exec::sandbox::sandbox_span(
+        "run_finished",
+        "1",
+        "2026-12-01T10:05:00Z",
+        Some(&item),
+        Some(1),
+        &[("status", json!("success"))],
+        "test-factory",
+    );
+    let cards = spiral_core::scorecard::scorecards(&[
+        spiral_exec::sandbox::sandbox_span(
+            "run_started",
+            "0",
+            "2026-12-01T10:00:00Z",
+            Some(&item),
+            Some(1),
+            &[],
+            "test-factory",
+        ),
+        warm_span,
+        finished,
+    ]);
+    assert_eq!(
+        cards[0].sandbox_allocation,
+        Some(spiral_core::factory::SandboxAllocation::Warm),
+        "the scorecard reads the event's recorded mode"
+    );
+}
