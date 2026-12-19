@@ -70,6 +70,8 @@ pub struct IngestReport {
     pub duplicates: usize,
     /// Records that could not become spans (bad JSON, no kind, no ts).
     pub parse_errors: usize,
+    /// Corrupted items recorded in the registry (issue #334).
+    pub corrupted_items: usize,
 }
 
 /// Run one ingest pass. `daemon_dir` may be missing altogether — the
@@ -126,6 +128,7 @@ pub fn apply_daemon_sync(
     let mut report = IngestReport {
         read: plan.read,
         parse_errors: plan.parse_errors,
+        corrupted_items: plan.corrupted_items,
         ..IngestReport::default()
     };
     for span in &plan.spans {

@@ -8,6 +8,7 @@ pub mod automation_store;
 pub mod catalog_store;
 pub mod chat_store;
 pub mod checkpoint_store;
+pub mod corrupted;
 pub mod credentials;
 pub mod credentials_secure;
 pub mod factory_files;

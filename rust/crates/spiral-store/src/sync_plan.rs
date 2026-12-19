@@ -195,6 +195,8 @@ pub struct DaemonSyncPlan {
     /// Records that could not become spans (bad JSON, no kind, no ts) —
     /// plus one per unread whole log file (the fused pass's verdict).
     pub parse_errors: usize,
+    /// Corrupted items recorded in the registry (issue #334).
+    pub corrupted_items: usize,
     /// The spans the apply half appends, in order. The store drops
     /// duplicates (ADR-0001 D4), so an overlap with live state is safe;
     /// the counts land in the report at apply time.
@@ -246,6 +248,7 @@ pub fn plan_daemon_sync(
         attempt: attempt.clone(),
         read: 0,
         parse_errors: 0,
+        corrupted_items: 0,
         spans: Vec::new(),
         offsets: Map::new(),
     };
@@ -339,7 +342,7 @@ pub fn plan_daemon_sync(
             // decode only repairs bytes the daemon already wrote broken.
             let segment = String::from_utf8_lossy(&window[..complete]).into_owned();
             for line in segment.split_inclusive('\n') {
-                ingest_line(&mut plan, line, factory_version);
+                ingest_line(&mut plan, line, factory_version, daemon_dir);
             }
         }
         offsets.insert(rel.to_string(), json!(start + complete as u64));
@@ -379,10 +382,27 @@ pub fn plan_daemon_sync(
     Ok(plan)
 }
 
+/// Extract work_item_id from a JSONL line (issue #334). Returns None if
+/// the line is malformed or the field is missing.
+fn extract_work_item_id_from_line(line: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(line)
+        .ok()
+        .and_then(|v| {
+            v.get("work_item_id")
+                .and_then(|id| id.as_str())
+                .map(String::from)
+        })
+}
+
 /// One raw log line into the plan: blank lines are padding (not
 /// records), malformed records are counted and skipped (ADR-0001 F3:
 /// one bad line never stops the pass).
-fn ingest_line(plan: &mut DaemonSyncPlan, raw_line: &str, factory_version: &str) {
+fn ingest_line(
+    plan: &mut DaemonSyncPlan,
+    raw_line: &str,
+    factory_version: &str,
+    daemon_dir: &Path,
+) {
     let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
     let line = line.strip_suffix('\r').unwrap_or(line);
     match daemon_line_to_span(line, factory_version) {
@@ -391,9 +411,33 @@ fn ingest_line(plan: &mut DaemonSyncPlan, raw_line: &str, factory_version: &str)
             plan.read += 1;
             plan.spans.push(span);
         }
-        Err(_) => {
+        Err(e) => {
             plan.read += 1;
             plan.parse_errors += 1;
+
+            // Record corrupted item in registry (issue #334)
+            use crate::corrupted;
+            let item_id = format!(
+                "corrupt-{}",
+                hex::encode(line.bytes().take(16).collect::<Vec<_>>())
+            );
+            let work_item_id =
+                extract_work_item_id_from_line(line).unwrap_or_else(|| "unknown".to_string());
+            let reason = format!("parse error: {e}");
+            let preview = if line.len() > 500 {
+                Some(format!("{}...", line.chars().take(500).collect::<String>()))
+            } else {
+                Some(line.to_string())
+            };
+
+            if corrupted::record_corrupted_item(daemon_dir, item_id, work_item_id, reason, preview)
+                .is_ok()
+            {
+                plan.corrupted_items += 1;
+            } else {
+                // Best effort: log but don't fail the pass
+                eprintln!("warning: failed to record corrupted item in registry");
+            }
         }
     }
 }

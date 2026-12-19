@@ -16,6 +16,7 @@ pub mod ci;
 pub mod connection_lifecycle;
 pub mod credproxy;
 pub mod dora;
+pub mod error_slots;
 pub mod experiment;
 pub mod factory;
 pub mod factory_spec;
