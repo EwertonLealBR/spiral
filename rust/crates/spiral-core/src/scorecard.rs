@@ -341,6 +341,18 @@ pub struct Scorecard {
     /// deserialize as 0 — the pre-#295 shape, never a count.
     #[serde(default)]
     pub compaction_count: usize,
+    /// The sandbox allocation the run's sandbox rode in (issue #328):
+    /// `warm` when the run's sandbox came from the pool's inventory,
+    /// `cold` when it was provisioned fresh, `unknown` when a lifecycle
+    /// span recorded the allocation as `unknown` — the pool's own event,
+    /// read off the newest sandbox lifecycle span carrying
+    /// `attrs.sandbox_allocation` (the newest event wins, a later run's
+    /// allocation replacing the earlier one). `None` while no span
+    /// recorded one: a pre-#328 run and a run that never had a sandbox
+    /// are both indistinguishable here (the scorecard never invents an
+    /// allocation), and older cards deserialize exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_allocation: Option<crate::factory::SandboxAllocation>,
 }
 
 /// RFC 3339 UTC → seconds since the epoch. The small pure helper every
@@ -486,6 +498,7 @@ fn score_run(
         peak_context_fill: None,
         final_context_fill: None,
         compaction_count: 0,
+        sandbox_allocation: None,
     };
     let mut started: Option<(String, f64)> = None; // the earliest run_started
     let mut finished: Option<(String, f64, bool)> = None; // ts, epoch, status == "success"
@@ -669,6 +682,20 @@ fn score_run(
                 if let Some(executed) = attr_str(&span.attrs, "model") {
                     card.model_executed = Some(executed);
                     card.reached_sdk = true;
+                }
+            }
+            // The run's sandbox allocation (issue #328): the pool's own
+            // event — `attrs.sandbox_allocation` (`warm`, `cold` or
+            // `unknown`) of the run's sandbox lifecycle span, the newest
+            // event winning. An unparseable value keeps the last-carried
+            // one; a missing one is simply no event (the run never had a
+            // sandbox or predates the field — never a silent default).
+            "sandbox_created" | "sandbox_extended" | "sandbox_capped" | "sandbox_destroyed"
+            | "sandbox_error" => {
+                if let Some(raw) = attr_str(&span.attrs, crate::factory::ATTR_SANDBOX_ALLOCATION) {
+                    if let Some(allocation) = crate::factory::SandboxAllocation::parse_name(&raw) {
+                        card.sandbox_allocation = Some(allocation);
+                    }
                 }
             }
             // Kinds not listed (any future dialect) touch no field.

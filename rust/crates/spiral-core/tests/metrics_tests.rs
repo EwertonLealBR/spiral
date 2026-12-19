@@ -3,6 +3,7 @@
 //! the even-count median, and the window/group helpers.
 
 use spiral_core::attribution::SOURCE_UNKNOWN;
+use spiral_core::factory::SandboxAllocation;
 use spiral_core::metrics::{
     by_factory, by_source, factory_entry, fleet_metrics, last_n_items, source_entry,
 };
@@ -62,6 +63,7 @@ fn card(
         peak_context_fill: None,
         final_context_fill: None,
         compaction_count: 0,
+        sandbox_allocation: None,
     }
 }
 
@@ -203,6 +205,11 @@ fn fleet_metrics_computes_every_field() {
     assert_eq!(metrics.runs_per_shipped_item, Some(6.0));
     // median of the shipped durations [1000, 500, 300] → 500.
     assert_eq!(metrics.median_duration_s, Some(500.0));
+    // The sandbox allocation rates (issue #328): the window records
+    // none — every card is pre-#328-shaped — so both are `null`
+    // (never a defaulted zero), matching the no-sandbox window.
+    assert_eq!(metrics.pool_hit_rate, None);
+    assert_eq!(metrics.cold_start_rate, None);
 
     // The serialisation keeps the table's field order (issue #36).
     let keys: Vec<String> = serde_json::to_value(&metrics)
@@ -228,6 +235,8 @@ fn fleet_metrics_computes_every_field() {
             "escaped_defect_rate",
             "runs_per_shipped_item",
             "median_duration_s",
+            "pool_hit_rate",
+            "cold_start_rate",
         ]
     );
 }
@@ -250,6 +259,55 @@ fn empty_input_has_null_rates() {
     assert_eq!(metrics.escaped_defect_rate, None);
     assert_eq!(metrics.runs_per_shipped_item, None);
     assert_eq!(metrics.median_duration_s, None);
+    assert_eq!(metrics.pool_hit_rate, None);
+    assert_eq!(metrics.cold_start_rate, None);
+}
+
+/// The sandbox allocation rates (issue #328) over a window that records
+/// allocations: warm and cold over the recorded window only. A run
+/// without a recorded allocation is out of both numerator and
+/// denominator, and `unknown` events stay out of both too.
+#[test]
+fn pool_hit_and_cold_start_rate_over_recorded_allocations() {
+    let mut recorded = window();
+    // Three of the six runs recorded an allocation: two warm, one cold.
+    recorded[0].sandbox_allocation = Some(SandboxAllocation::Warm);
+    recorded[1].sandbox_allocation = Some(SandboxAllocation::Warm);
+    recorded[3].sandbox_allocation = Some(SandboxAllocation::Cold);
+    let metrics = fleet_metrics(&recorded);
+    // 2 warm of the 3 recorded (the other three runs never recorded —
+    // out of both rates, never defaulted to cold).
+    assert!(
+        near(metrics.pool_hit_rate.expect("rate set"), 2.0 / 3.0),
+        "pool_hit_rate"
+    );
+    assert!(
+        near(metrics.cold_start_rate.expect("rate set"), 1.0 / 3.0),
+        "cold_start_rate"
+    );
+
+    // An `unknown` event is the pool admitting it doesn't know: it
+    // joins neither rate's numerator. The recorded window is still the
+    // three warm/cold runs (unknown is out of the denominator too).
+    recorded[4].sandbox_allocation = Some(SandboxAllocation::Unknown);
+    let metrics = fleet_metrics(&recorded);
+    assert!(
+        near(metrics.pool_hit_rate.expect("rate set"), 2.0 / 3.0),
+        "pool_hit_rate with unknown"
+    );
+    assert!(
+        near(metrics.cold_start_rate.expect("rate set"), 1.0 / 3.0),
+        "cold_start_rate with unknown"
+    );
+
+    // No recorded allocation at all: both `null`, never a zero.
+    let mut none_window = window();
+    for card in &mut none_window {
+        card.sandbox_allocation = None;
+    }
+    let metrics = fleet_metrics(&none_window);
+    assert_eq!(metrics.pool_hit_rate, None);
+    assert_eq!(metrics.cold_start_rate, None);
 }
 
 /// Zero denominators are `null`; a live non-shipped window still rates

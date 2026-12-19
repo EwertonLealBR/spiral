@@ -238,6 +238,14 @@ return pill(cls,esc(String(s).replace('_',' ')));}
 // to its `answered` state. Every other item renders exactly as before.
 function intentPill(it){if(!it||it.intent!=='health_check'&&it.intent!=='informational')return '';
 return pill('ok','fast path · '+esc(String(it.intent).replace('_',' ')));}
+// The sandbox allocation pill (issue #328): how the item's newest run
+// got its sandbox — warm (the pool's inventory), cold (a fresh
+// provision) or unknown (the pool didn't say) — read off the trace
+// record, never inferred. An item with no recorded allocation renders
+// nothing: the pre-#328 shape and the sandbox-less item look alike.
+function allocationPill(it){const a=it&&it.sandbox_allocation;if(!a)return '';
+const cls=a==='warm'?'ok':(a==='cold'?'warn':'dim');
+return pill(cls,'sandbox '+esc(String(a).replace('_',' ')));}
 // The task-to-run provenance (issue #113): the automation that executed
 // the creating run and a copyable `run N` reference, one cell in the
 // source panel. Nothing stamped renders the neutral placeholder — a
@@ -331,7 +339,7 @@ function renderItems(d){const el=document.getElementById('workitems');
 const items=d.items||[];
 if(!items.length){el.innerHTML='<span class="dim">no work items in the trace store yet (run `spiral ingest`)</span>';return;}
 rows='';items.forEach(it=>{const diag=it.failure_log?'<button type="button" class="rbtn" data-faillog="'+esc(it.item)+'" title="diagnose in page: the run log '+esc(it.failure_log)+'">failure log</button>':'';
-rows+='<tr tabindex="0" data-row="1"><td><code>'+esc(it.item)+'</code></td><td>'+itemStatePill(it.state)+(intentPill(it)?' '+intentPill(it):'')+(diag?' '+diag:'')+
+rows+='<tr tabindex="0" data-row="1"><td><code>'+esc(it.item)+'</code></td><td>'+itemStatePill(it.state)+(intentPill(it)?' '+intentPill(it):'')+(allocationPill(it)?' '+allocationPill(it):'')+(diag?' '+diag:'')+
 '</td><td>'+sourceCell(it)+'</td><td>'+esc(it.owner||'—')+'</td><td class="dim">'+esc(it.agent||'—')+'</td><td>'+esc((it.runs||[]).length)+'</td><td>'+esc(it.retries||0)+'</td><td title="'+esc((it.action_ambiguous?('ambiguous '+it.action_ambiguous+' · '):'')+'action failures '+(it.action_failures||0))+'">'+esc(it.action_failures||0)+'</td><td>'+shortIso(it.last_ts)+'</td><td>'+retryCell(it)+'</td><td>'+archiveCell(it)+'</td></tr>';});
 el.innerHTML='<table><tr><th>item</th><th>state</th><th>source</th><th>owner</th><th>agent</th><th>runs</th><th>retries</th><th>action failures</th><th>last activity</th><th>retry</th><th>archive</th></tr>'+rows+'</table>'+
 '<div class="dim" style="padding:6px 8px 0">trace store parse_errors: '+esc(d.parse_errors==null?'—':d.parse_errors)+'</div>';
@@ -558,8 +566,9 @@ if(!cards.length){el.innerHTML='<span class="dim">no finished runs in the trace 
 rows='';cards.forEach(c=>{rows+='<tr><td><code>'+esc(c.item)+'</code></td><td>'+esc(c.run)+'</td>'+
 '<td>'+cardOutcomePill(c)+'</td><td>'+esc(c.ci_red||0)+'</td><td>'+esc(c.fallbacks||0)+'</td>'+
 '<td>'+fmtS(c.duration_s)+'</td><td>'+esc(c.ci_runs||0)+'</td><td>'+ctxToks(c.final_context_fill)+' / '+ctxToks(c.peak_context_fill)+'</td><td>'+esc(c.compaction_count||0)+'</td>'+
+'<td>'+esc(c.sandbox_allocation||'—')+'</td>'+
 '<td>'+esc(c.runner||'—')+'</td><td>'+shortIso(c.finished_ts)+'</td></tr>';});
-el.innerHTML='<table><tr><th>item</th><th>run</th><th>outcome</th><th>ci red</th><th>fallbacks</th><th>duration</th><th>ci runs</th><th>final / peak ctx</th><th>compactions</th><th>runner</th><th>finished</th></tr>'+rows+'</table>'+
+el.innerHTML='<table><tr><th>item</th><th>run</th><th>outcome</th><th>ci red</th><th>fallbacks</th><th>duration</th><th>ci runs</th><th>final / peak ctx</th><th>compactions</th><th>sandbox</th><th>runner</th><th>finished</th></tr>'+rows+'</table>'+
 '<div class="dim" style="padding:6px 8px 0">'+esc(cards.length)+' finished runs, newest first · in-flight runs score without a span until they finish · ctx = context fill in tokens (issue #295: condenser readings filtered, most recently active bucket)</div>';}
 function ctxToks(v){return v==null?'—':v.toLocaleString('en-US');}
 async function pollScorecards(){try{const res=await fetch('/api/scorecards',{cache:'no-store'});
@@ -572,7 +581,7 @@ return '<tr><td>'+lead+'</td><td>'+esc(f.runs==null?'—':f.runs)+'</td><td>'+es
 '</td><td>'+esc(f.items_shipped==null?'—':f.items_shipped)+'</td><td>'+pct(f.first_pass_ci_rate)+
 '</td><td>'+pct(f.verifier_pass_rate)+'</td><td>'+pct(f.park_rate)+'</td><td>'+pct(f.fail_rate)+
 '</td><td>'+pct(f.escaped_defect_rate)+'</td><td>'+(f.runs_per_shipped_item==null?'—':f.runs_per_shipped_item.toFixed(2))+
-'</td><td>'+fmtS(f.median_duration_s)+'</td></tr>';}
+'</td><td>'+fmtS(f.median_duration_s)+'</td><td>'+pct(f.pool_hit_rate)+'</td><td>'+pct(f.cold_start_rate)+'</td></tr>';}
 function renderMetrics(d){const el=document.getElementById('metrics');
 const m=d.metrics;if(!m){el.innerHTML='<span class="dim">no metrics'+
 ((d.error==null)?'':' — '+esc(d.error))+'</span>';return;}
@@ -580,9 +589,9 @@ let rows=metricsRow(m);
 (d.by_factory||[]).forEach(f=>{rows+=metricsRow(f);});
 el.innerHTML='<table><tr><th>version</th><th>runs</th><th>items</th><th>shipped</th>'+
 '<th>first-pass CI</th><th>verifier pass</th><th>park</th><th>fail</th><th>escaped</th>'+
-'<th>runs / shipped</th><th>median duration</th></tr>'+rows+'</table>'+
+'<th>runs / shipped</th><th>median duration</th><th>pool hit</th><th>cold start</th></tr>'+rows+'</table>'+
 '<div class="dim" style="padding:6px 8px 0">over the finished runs of the trace store · '+
-esc((d.by_factory||[]).length)+' factory version(s)</div>';}
+esc((d.by_factory||[]).length)+' factory version(s) · pool hit / cold start over the runs that recorded a sandbox allocation (issue #328)</div>';}
 async function pollMetrics(){try{const res=await fetch('/api/metrics',{cache:'no-store'});
 if(!res.ok)throw new Error('HTTP '+res.status);
 renderMetrics(await res.json());}catch(e){document.getElementById('metrics').innerHTML=

@@ -420,6 +420,17 @@ pub struct ItemView {
     /// exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_context: Option<crate::factory::RunContext>,
+    /// The newest sandbox allocation the item's runs recorded (issue
+    /// #328): `warm`, `cold` or `unknown`, read off the newest sandbox
+    /// lifecycle span carrying `attrs.sandbox_allocation` — how the
+    /// item's most recent sandbox was acquired, the pool's own answer
+    /// rather than an inference from timing. The newest event wins: a
+    /// later run's allocation replaces the earlier one. `None` while
+    /// no span recorded one: a pre-#328 item serialises exactly as
+    /// before, and a run with no sandbox is indistinguishable from one
+    /// that predates the field (the fold never invents an allocation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_allocation: Option<crate::factory::SandboxAllocation>,
     /// Count of spans that carried a `run_context` on a non-run record
     /// (issue #185): a context is only meaningful on a run-family
     /// record, so a `run_context` riding anything else is a misplaced
@@ -620,6 +631,24 @@ pub fn fold_traced(spans: &[Span], mut trace: Option<&mut Vec<Transition>>) -> I
                 view.run_context = Some(context);
             } else {
                 view.run_context_misplaced += 1;
+            }
+        }
+
+        // The sandbox allocation (issue #328): a sandbox lifecycle
+        // record carries how its sandbox was acquired — `attrs.
+        // sandbox_allocation` (`warm`, `cold` or `unknown`) — the pool's
+        // own event-driven answer, never inferred from timing or state.
+        // The newest event wins: a later run's allocation replaces the
+        // earlier one, so the view always names the mode the item's
+        // most recent sandbox rode in. An unparseable or missing value
+        // keeps the last-carried mode (never invents one); a null or
+        // absent stamp is simply no event, and the item stays without
+        // an allocation rather than defaulting to a real mode.
+        if is_sandbox_lifecycle_span(&span.kind) {
+            if let Some(raw) = attr_str(&span.attrs, crate::factory::ATTR_SANDBOX_ALLOCATION) {
+                if let Some(allocation) = crate::factory::SandboxAllocation::parse_name(&raw) {
+                    view.sandbox_allocation = Some(allocation);
+                }
             }
         }
 
@@ -1455,6 +1484,24 @@ fn attr_str(attrs: &Map<String, Value>, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_string)
+}
+
+/// Whether a span is one of the sandbox lifecycle records (issue #328):
+/// the kinds the sandbox lifecycle manager writes (`sandbox_created`,
+/// `sandbox_extended`, `sandbox_capped`, `sandbox_destroyed`,
+/// `sandbox_error`) — the records that carry the run's sandbox
+/// allocation (`attrs.sandbox_allocation`). A future lifecycle kind not
+/// listed here touches no view field (same discipline as the scorecard's
+/// match arms).
+fn is_sandbox_lifecycle_span(kind: &str) -> bool {
+    matches!(
+        kind,
+        "sandbox_created"
+            | "sandbox_extended"
+            | "sandbox_capped"
+            | "sandbox_destroyed"
+            | "sandbox_error"
+    )
 }
 
 /// The parked status note a park-folding arm reads (issue #186): the

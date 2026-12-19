@@ -415,6 +415,7 @@ fn answered(run: u64) -> Scorecard {
         peak_context_fill: None,
         final_context_fill: None,
         compaction_count: 0,
+        sandbox_allocation: None,
     }
 }
 
