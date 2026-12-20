@@ -26,6 +26,9 @@ pub mod components;
 /// #50): the shells from `/etc/shells` and `$SHELL`, the repos under the
 /// home folder — the reader thread's work, all of it reading.
 pub mod discover;
+/// Indicator ownership mechanism (issue #133): ensures exactly one
+/// component renders the loading indicator for each async state.
+pub mod indicator_ownership;
 /// The single-instance lock (issue #362): prevents port collisions on the
 /// loopback dashboard when multiple copies launch.
 pub mod instance_lock;
