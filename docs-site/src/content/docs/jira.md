@@ -68,6 +68,18 @@ Both carry the same category prefix; the type is the second axis, not a replacem
 The project is team-managed: if `Bug` is missing from the issue-type picker, add it in Project settings →
 Issue types first.
 
+## Definition of Done
+
+**Applies to every ticket in `SPR`.** A ticket is not done until all of these are true:
+
+- [ ] **All tests pass** — the full CI checks on the final commit are green (`ci ok`).
+- [ ] **Documentation ships with the implementation** — every implementation must include a document change.
+  A feature shipped without its ADR and its entry on the
+  [features page](https://masoudghanbarii.github.io/spiral/features/) is not completely delivered.
+- [ ] **The work is merged to `master`** and the ticket moves to `Done`.
+
+An implementation that passes tests but has no documentation update is still open, not delivered.
+
 ## Labels and priority
 
 Tickets imported from GitHub keep their provenance:
