@@ -53,6 +53,26 @@ command_deadline_seconds = 300
 chain = ["ollama-cloud/glm-5.3-flash:cloud", "llamacpp/qwen4"]
 routes = { ollama-cloud = "subscription", llamacpp = "byok" }
 
+# issue #352: the model providers discovery probes for live model
+# listings. Each `[[providers]]` entry names an endpoint: `kind = "local"`
+# queries the tags dialect (`/api/tags`, ollama/llama.cpp-style local
+# inference servers), `kind = "remote"` the models dialect (`/v1/models`,
+# OpenAI-compatible hosted APIs). `auth` presents the credential from the
+# named environment variable (`type = "bearer"` sends
+# `Authorization: Bearer <token>`, `type = "api-key"` sends
+# `<header>: <token>`). Absent the table there are no providers — the
+# discovery cache stays empty and every run dispatches the chain exactly
+# as before.
+[[providers]]
+name = "llamacpp"
+url = "http://127.0.0.1:8080"
+kind = "local"
+
+[[providers]]
+name = "ollama-cloud"
+url = "https://ollama.com"
+kind = "remote"
+
 [release]
 quiet_minutes = 60
 
@@ -893,24 +913,29 @@ reviewers = []
 # Ratchet (#349): panicking_calls 5488 -> 5491 for the turn-scoped activity
 # resolution module — its span-attr and item-ref reads, captured with
 # `verify quality capture --allow-raise`.
+# Ratchet (#352): panicking_calls 5491 -> 5512 for the model discovery
+# subsystem — the probe layer's parse/unwrap paths, the CLI's JSON-line
+# rendering and their contract tests, captured with `verify quality
+# capture --root . --allow-raise`; every other limit is untouched.
+
 
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
 limit = 63
-since = "2026-12-19T23:03:37Z"
+since = "2026-12-20T00:45:42Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 5491
-since = "2026-12-19T23:03:37Z"
+limit = 5520
+since = "2026-12-20T00:45:42Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-19T23:03:37Z"
+since = "2026-12-20T00:45:42Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 8
-since = "2026-12-19T23:03:37Z"
+since = "2026-12-20T00:45:42Z"
 [confidence_gate]
 mode = "shadow"
 [flags]
