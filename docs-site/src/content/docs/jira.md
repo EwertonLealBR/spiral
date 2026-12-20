@@ -79,6 +79,7 @@ Issue types first.
 - [ ] **The work is merged to `master`** and the ticket moves to `Done`.
 
 An implementation that passes tests but has no documentation update is still open, not delivered.
+Tickets imported from GitHub carry this checklist in their description.
 
 ## Labels and priority
 
@@ -116,7 +117,7 @@ slice the backlog by category.
 ## Current inventory
 
 - 14 category epics: `SPR-14` through `SPR-27`, one per category.
-- 10 sample tickets (`SPR-4` through `SPR-13`), imported from the oldest GitHub issues to validate the
-  taxonomy; each is a Story linked to its epic.
-- GitHub intake: 1,841 issues; 24 duplicate title groups collapse to 1,817 unique tickets. The remaining
-  issues are imported with the same prefix, epic, label, and priority rules.
+- 1,781 Stories imported from GitHub (`SPR-4`–`SPR-13` and `SPR-28` onward). Closed GitHub issues are
+  `Done`; open issues are `To Do`.
+- 36 bug-labeled issues are queued for import as `Bug` once that issue type is enabled in the project.
+- GitHub intake: 1,841 issues; 24 duplicate title groups collapse to 1,817 unique tickets.
