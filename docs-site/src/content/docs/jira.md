@@ -13,7 +13,7 @@ description: How Spiral work is tracked in Jira — project SPR, the proposed Gi
 <figure class="jira-flow">
 <svg class="jf-svg" viewBox="0 0 900 590" role="img" aria-labelledby="jf-wow-title jf-wow-desc" xmlns="http://www.w3.org/2000/svg">
   <title id="jf-wow-title">Proposed ways of working: watcher to GitHub issue, Jira prioritization, issue-agent delivery, and status writeback</title>
-  <desc id="jf-wow-desc">Five stages in two rows. Row one: spiral-watcher files a public GitHub issue; the GitHub issue and a full-context Jira ticket stay in sync; the product owner prioritizes and marks Ready in Jira, while a fast lane can auto-ready low-risk tickets, setting the agent-ready label and rank on GitHub. Row two: issue-agent consumes agent-ready issues in rank order with a bounded pool of parallel workers, and the pull request, CI and merge flow writes status back to Jira and comments on the public issue.</desc>
+  <desc id="jf-wow-desc">Five stages in two rows. Row one: spiral-watcher files a public GitHub issue; the GitHub issue and a full-context Jira ticket stay in sync; the product owner prioritizes and marks Ready in Jira, while a fast lane can auto-ready low-risk tickets, setting the agent-ready label and rank on GitHub. Row two: issue-agent consumes agent-ready issues from the Next Up lane one at a time in rank order, and the pull request, CI and merge flow writes status back to Jira and comments on the public issue.</desc>
   <defs>
     <marker id="jf-a-gray" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="jf-arrowhead"/></marker>
     <marker id="jf-a-accent" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" class="jf-arrowhead jf-arrowhead-accent"/></marker>
@@ -66,7 +66,7 @@ description: How Spiral work is tracked in Jira — project SPR, the proposed Gi
     <text class="jf-sub" x="33" y="403">EXECUTION GATE</text>
     <line class="jf-line" x1="33" y1="416" x2="402" y2="416"/>
     <text class="jf-text" x="33" y="444">• picks Next Up only · rank order</text>
-    <text class="jf-text" x="33" y="470">• bounded parallel workers (WIP limit)</text>
+    <text class="jf-text" x="33" y="470">• one ticket at a time, serially</text>
     <text class="jf-text" x="33" y="496">• isolated worktree per issue</text>
     <text class="jf-text" x="33" y="522">• ignores the triage backlog — no FIFO flood</text>
   </g>
@@ -112,19 +112,22 @@ description: How Spiral work is tracked in Jira — project SPR, the proposed Gi
    bridge writes the priority/rank and the `agent-ready` label onto the GitHub issue. Low-risk,
    well-scoped tickets can enter through an auto-ready fast lane (from the auto-triage rollout,
    staged silent → draft → auto), while the PO keeps priority, rank, and veto over everything.
-4. **issue-agent executes ready work in parallel.** It consumes issues carrying `agent-ready` —
-   **only from the `Next Up` lane, never from the backlog** — highest Jira rank first, across a
-   bounded pool of parallel workers (WIP limit) with an isolated worktree per issue — removing the
-   single-worker/PO-handoff bottleneck without a FIFO flood. issue-agent also **owns the lane
-   transitions**: it moves the ticket to `In Progress` when a worker starts, and moves it to `Done`
-   only when the [Definition of Done](#definition-of-done) checklist is fully met.
+4. **issue-agent executes ready work one ticket at a time.** It consumes issues carrying
+   `agent-ready` — **only from the `Next Up` lane, never from the backlog** — highest Jira rank
+   first, **serially: one ticket in flight at a time**, exactly as it works today, with an isolated
+   worktree per issue. issue-agent also **owns the lane transitions**: it moves the ticket to
+   `In Progress` when it starts, and moves it to `Done` only when the
+   [Definition of Done](#definition-of-done) checklist is fully met — only then does it pick the
+   next ticket.
 5. **Delivery writes back.** PR/CI/merge updates the public issue and writes `In Progress` →
    `Done`, the PR link, and comments back to Jira. The issue closes only when completely shipped.
 
-**Throughput.** The slow path is intentionally not a single serial queue: the PO's Ready label is
-not required one ticket at a time for trusted low-risk work, and a single issue-agent process is
-not the concurrency limit. Parallel workers still respect Jira rank, the WIP limit bounds CI load,
-and the rank from the PO is what decides what starts next.
+**Throughput.** The slow path is intentionally serial: issue-agent works **one ticket at a time**,
+highest rank first, and only after a ticket reaches `Done` does it pick the next one. What keeps
+this fast is not parallelism but the gates ahead of it — the auto-ready fast lane keeps `Next Up`
+stocked, and a clean `Done` writeback frees the agent immediately for the next ticket. If the PO
+ever wants more throughput, the lever is adding issue-agent capacity (one process per lane slice),
+not batching work into an unordered flood.
 
 | Concern | Owner | Sync direction |
 |---|---|---|
@@ -366,8 +369,10 @@ Rules:
 
 - **issue-agent picks from `Next Up` only.** It never pulls from the backlog — a backlog ticket has
   no `agent-ready` label and no rank, and the picker ignores it (no FIFO flood).
+- **issue-agent works serially, one ticket at a time.** It takes the highest-ranked `Next Up`
+  ticket, finishes it to `Done`, and only then picks the next one — exactly as it runs today.
 - **issue-agent owns the lane transitions** between `Next Up` → `In Progress` → `Done`:
-  - moves the ticket to `In Progress` the moment a worker claims the issue;
+  - moves the ticket to `In Progress` the moment it claims the issue;
   - moves it to `Done` **only when every DoD criterion is met** — tests green, documentation and
     features-page entry shipped, work merged to `master`, GitHub issue closed;
   - if the DoD check fails after work starts, the ticket goes **back to `Next Up`** with a comment
