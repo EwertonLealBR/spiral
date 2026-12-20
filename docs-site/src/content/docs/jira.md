@@ -1,75 +1,110 @@
 ---
-title: Jira tracker
-description: Spiral's work tracker — project SPR, the category epics, Story/Bug ticket types and summary prefixes.
+title: Jira ticket taxonomy
+description: How Spiral work is tracked in Jira — project SPR, category epics, and the Story/Bug split.
 ---
 
-Work is tracked in Jira Cloud at [spiralfactory.atlassian.net](https://spiralfactory.atlassian.net), project **Spiral** (key `SPR`), on [board 2](https://spiralfactory.atlassian.net/jira/software/projects/SPR/boards/2?filter=&groupBy=none) and its [backlog](https://spiralfactory.atlassian.net/jira/software/projects/SPR/boards/2/backlog).
+Spiral's backlog lives in Jira project **Spiral** (`SPR`), board **KAN board** (board 2), with GitHub issues in
+[`masoudghanbarii/spiral`](https://github.com/masoudghanbarii/spiral/issues) as the intake source.
 
-Tickets are `SPR-<n>`. The board workflow is three columns: `To Do` → `In Progress` → `Done`.
-
-## Ticket types
-
-| Type | Level | Use |
-| --- | --- | --- |
-| **Epic** | Category | One epic per Spiral category (table below). Every activity ticket belongs to one. |
-| **Story** | Activity | A feature or unit of work delivering part of a category. |
-| **Bug** | Defect | An issue or incident to fix inside a category. Not yet enabled in the team-managed project; the 10 mirrored issues are all Stories for now. |
-| Subtask | Breakdown | Optional split of a story or bug. |
-
-Priority follows the GitHub label scale: `P0-critical` → Highest, `P1-high` → High, `P2-normal` → Medium, `P3-low` → Low.
-
-## Categories (Epics)
-
-Fourteen category epics, one per area of the repo:
-
-| Prefix | Epic | Scope | Key |
-| --- | --- | --- | --- |
-| `[APP]` | App | Human-facing clients: desktop (egui/macOS), web dashboard UI, mobile/companion | SPR-14 |
-| `[DESIGN]` | Design | UI/UX and product design: tokens, logo/icons, theme, component kit, motion, onboarding, visual review, accessibility | SPR-15 |
-| `[RUNNER]` | Runner | Agent execution: spawn/launch, engine adapters, subprocesses, retry, resume, teardown | SPR-16 |
-| `[STORE]` | Store | Trace store, state fold, JSONL/SQLite persistence, migrations, indexes, pagination | SPR-17 |
-| `[SECURITY]` | Security | Credentials, tokens, OAuth, secrets, redaction, sandbox/isolation, permissions | SPR-18 |
-| `[MODELS]` | Models | Model catalog, providers, fallback chains, context/compaction, cost, quota, budgets | SPR-19 |
-| `[QUEUE]` | Queue | Queueing, scheduling, cron, dispatch, concurrency, wake/admission, fairness | SPR-20 |
-| `[WORKSPACES]` | Workspaces | Worktrees, git operations, branches, checkout, repository identity | SPR-21 |
-| `[INTEGRATIONS]` | Integrations | GitHub/forges, CI checks, webhooks, MCP, trackers | SPR-22 |
-| `[OPS]` | Ops | Release, packaging, installer, self-update, observability, diagnostics, health | SPR-23 |
-| `[VERIFY]` | Verify | Independent verifier, scorecards, DQS, merge gates, rubrics | SPR-24 |
-| `[FLEET]` | Fleet | Multi-host, SSH, pairing, relay, placement | SPR-25 |
-| `[ORCHESTRATION]` | Orchestration | Subagents, delegation, agent-to-agent messaging, memory/skills, intake/triage | SPR-26 |
-| `[CLI & DOCS]` | CLI & Docs | `spiral-cli`, YAML/factory config, docs, ADRs, design system | SPR-27 |
-
-## Summary format
-
-Every ticket summary starts with its category prefix in square brackets, then the original title:
+Every ticket carries one **category** — in its epic link and as an uppercase prefix in the summary:
 
 ```text
 [STORE] Span schema and the append-only JSONL trace store
-[STORE] Ingest the issue-agent daemon log and ledger into the trace store
-[INTEGRATIONS] GitHub ingest adapter behind a trait (pull requests, CI, merges, releases)
-[APP] Desktop app shell: spiral-app crate, pure app state in core, headless UI tests
 ```
 
-The GitHub issue number is not in the summary — it lives in the description footer next to the source link.
+## Three ticket types
 
-## Mirrored from GitHub
+| Type | Level | Use for | Example |
+|---|---|---|---|
+| **Epic** | Category | One epic per category — the home for all work in that area | `Store` (`SPR-17`) |
+| **Story** | Activity | A feature, capability, or unit of work that delivers something | `[STORE] Span schema and the append-only JSONL trace store` (`SPR-6`) |
+| **Bug** | Incident | Broken behaviour, a regression, or an incident to fix | `[RUNNER] agent_timeout does not bound runs orphaned by daemon reloads` (`#99`) |
 
-Spiral's backlog is mirrored from [masoudghanbarii/spiral issues](https://github.com/masoudghanbarii/spiral/issues):
+`Subtask` exists only to split a Story. It is not a category and never carries the prefix.
 
-- Exact duplicate titles are dropped before import (1,841 GitHub issues → 1,817 unique).
-- Description carries the original issue body converted to Jira ADF, plus a footer with the source URL, GitHub state, open date and labels.
-- Labels: `github`, `gh-<number>`, and the original GitHub labels (e.g. `enhancement`, `P2-normal`, `bug`).
-- GitHub `bug`-labelled issues map to **Bug** once that type is added to the project; everything else is **Story**. Both attach to the ticket's category epic.
+## Categories
 
-| GitHub issue | Jira key | Type | Epic | Summary |
-| --- | --- | --- | --- | --- |
-| [#12](https://github.com/masoudghanbarii/spiral/issues/12) | SPR-6 | Story | Store | `[STORE] [ADR-0001 F2] Span schema and the append-only JSONL trace store` |
-| [#16](https://github.com/masoudghanbarii/spiral/issues/16) | SPR-10 | Story | Integrations | `[INTEGRATIONS] [ADR-0001 F6] GitHub ingest adapter behind a trait` |
-| [#24](https://github.com/masoudghanbarii/spiral/issues/24) | SPR-13 | Story | App | `[APP] [ADR-0001 A1] Desktop app shell: spiral-app crate` |
+Ten primary categories, four secondary ones. Each is an epic in the backlog.
 
-## Current state (2026-12-20)
+Examples marked `#N` are GitHub intake issues that will carry that prefix once imported; `SPR-N` examples are
+already in Jira.
 
-- Project renamed from `KAN` "Spiral Board" to `SPR` "Spiral".
-- All 14 category epics created (SPR-14 to SPR-27).
-- First 10 mirrored issues imported as Stories (SPR-4 to SPR-13) and attached to their epics.
-- The project is team-managed: its issue types are Epic, Story, Task and Subtask. Adding the **Bug** type is done once in project settings → Issue types (or by recreating the project as company-managed, which has Bug built in).
+| Prefix | Epic | Scope | Example |
+|---|---|---|---|
+| `[APP]` | App | Human-facing clients: desktop (egui/macOS), web dashboard UI, mobile/companion | `[APP] Desktop app shell` (`SPR-13`) |
+| `[DESIGN]` | Design | UI/UX and product design: tokens, logo/icons, theme, components, motion, onboarding, visual review, a11y | `[DESIGN] Design tokens and DESIGN.md` (`#45`) |
+| `[RUNNER]` | Runner | Agent execution: spawn/launch, engine adapters, subprocesses, retry, resume, teardown | `[RUNNER] Add run resume so interrupted agent work continues after restart` (`#1956`) |
+| `[STORE]` | Store | Trace store, state fold, JSONL/SQLite persistence, migrations, indexes, pagination | `[STORE] Add indexed spans store with migration machinery` (`#1862`) |
+| `[SECURITY]` | Security | Credentials, tokens, OAuth, secrets, redaction, sandbox/isolation, permissions | `[SECURITY] Per-run egress allowlist and scoped tool permissions` (`#1525`) |
+| `[MODELS]` | Models | Model catalog, providers, fallback chains, context/compaction, cost, quota, budgets | `[MODELS] Configurable model fallback chain with failover visibility` (`#1580`) |
+| `[QUEUE]` | Queue | Queueing, scheduling, cron, dispatch, concurrency, wake/admission, fairness | `[QUEUE] Add fairness-aware priority scheduling to the job queue` (`#1378`) |
+| `[WORKSPACES]` | Workspaces | Worktrees, git operations, branches, checkout, repo identity | `[WORKSPACES] Automatic worktree lifecycle cleanup` (`#404`) |
+| `[INTEGRATIONS]` | Integrations | GitHub/forges, CI checks, webhooks, MCP, trackers | `[INTEGRATIONS] GitHub ingest adapter behind a trait` (`SPR-10`) |
+| `[OPS]` | Ops | Release, packaging, installer, self-update, observability, diagnostics, health | `[OPS] Release packaging pipeline for pinned runner images` (`#627`) |
+| `[VERIFY]` | Verify | Independent verifier, scorecards, DQS, merge gates, rubrics | `[VERIFY] Run scorecard and spiral score` (`SPR-11`) |
+| `[FLEET]` | Fleet | Multi-host, SSH, pairing, relay, placement | `[FLEET] Multi-host fleet placement with resource-aware scheduling` (`#1207`) |
+| `[ORCHESTRATION]` | Orchestration | Subagents, delegation, agent-to-agent messaging, memory/skills, intake/triage | `[ORCHESTRATION] Named subagent definitions with per-type model` (`#999`) |
+| `[CLI & DOCS]` | CLI & Docs | `spiral-cli`, YAML/factory config, docs, ADRs, design system | `[CLI & DOCS] Load and validate factory.toml` (`SPR-9`) |
+
+## Choosing a category
+
+One category per ticket. Pick by **where the code change lands**, not by what the ticket is *about* —
+the subject of an issue is usually broader than the seam it touches.
+
+| Ticket | Looks like | Category | Why |
+|---|---|---|---|
+| Per-run egress allowlist for agent worktrees | Workspaces | `[SECURITY]` | policy lives in the sandbox/credential layer |
+| Multi-repo selection for worktree-isolated delegated tasks | Orchestration | `[WORKSPACES]` | the change is in the worktree checkout path |
+| Propagate paired-worker identity into the trace store | Fleet | `[STORE]` | it lands in span ingestion |
+| Desktop auto-update pipeline | App | `[OPS]` | installer/update subsystem, not UI |
+
+## Story vs Bug
+
+- **Story** — new capability, feature, improvement, or a piece of enabling work.
+- **Bug** — something that is broken today: wrong behaviour, regression, incident, data loss.
+
+Both carry the same category prefix; the type is the second axis, not a replacement for it.
+
+The project is team-managed: if `Bug` is missing from the issue-type picker, add it in Project settings →
+Issue types first.
+
+## Labels and priority
+
+Tickets imported from GitHub keep their provenance:
+
+- `github` — every imported ticket
+- `gh-<number>` — the source issue number (e.g. `gh-1862`)
+- GitHub type labels — `enhancement`, `bug`, `chore`, `documentation`, `security`
+- GitHub priority labels, mapped to Jira priority:
+
+| GitHub label | Jira priority |
+|---|---|
+| `P0-critical` | Highest |
+| `P1-high` | High |
+| `P2-normal` | Medium |
+| `P3-low` | Low |
+
+The original issue URL, state, open date, and label list are kept in each ticket's description footer.
+
+## Workflow
+
+`To Do` → `In Progress` → `Done`.
+
+Backlog placement is the board's backlog; a ticket leaves it when it reaches `Done`. The epic link is how you
+slice the backlog by category.
+
+## Filing checklist
+
+1. Pick the category by the seam the change lands in.
+2. Prefix the summary: `[CATEGORY] <title>`.
+3. Set the type: `Story` for new work, `Bug` for defects.
+4. Link the epic for that category.
+5. For imported GitHub work, keep `github` + `gh-<number>` labels so the source stays traceable.
+
+## Current inventory
+
+- 14 category epics: `SPR-14` through `SPR-27`, one per category.
+- 10 sample tickets (`SPR-4` through `SPR-13`), imported from the oldest GitHub issues to validate the
+  taxonomy; each is a Story linked to its epic.
+- GitHub intake: 1,841 issues; 24 duplicate title groups collapse to 1,817 unique tickets. The remaining
+  issues are imported with the same prefix, epic, label, and priority rules.
