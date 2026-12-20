@@ -26,16 +26,20 @@ use serde_json::{json, Value};
 use spiral_core::assignment::Assignment;
 use spiral_core::capabilities::{EffortLevel, EffortPolicy, ModelCatalog};
 use spiral_core::context::ContextPropagationConfig;
+use spiral_core::credential_resolution::{
+    resolve as resolve_credential, CredentialCandidate, CredentialSourceKind,
+};
 use spiral_core::diff_guard::{assess, diff_size_exceeded_span, Assessment, GuardConfig};
 use spiral_core::governance::{classify, stop_rule, ChurnClass};
 use spiral_core::intake::IntakeJob;
 use spiral_core::lifecycle::iso;
 use spiral_core::runner::{
     agent_exit_span, checkpoint_cancelled_span, checkpoint_expired_span, checkpoint_resumed_span,
-    checkpoint_span, display_model, empty_run_span, model_retry_span, next_model,
-    parse_checkpoint_request, render_builder_prompt, report_comment, run_denied_span,
-    run_elapsed_warning_span, run_finished_span, run_log_name, run_started_span, worktree_name,
-    BuilderJob, Phase, RunnerHome, CHECKPOINT_FILE, RUNNER_PROMPT_MAX_CHARS, STATUS_CHECKPOINT,
+    checkpoint_span, credential_divergence_warning_span, credential_resolved_span, display_model,
+    empty_run_span, model_retry_span, next_model, parse_checkpoint_request, render_builder_prompt,
+    report_comment, run_denied_span, run_elapsed_warning_span, run_finished_span, run_log_name,
+    run_started_span, worktree_name, BuilderJob, Phase, RunnerHome, CHECKPOINT_FILE,
+    RUNNER_PROMPT_MAX_CHARS, STATUS_CHECKPOINT,
 };
 use spiral_core::runner_resolve::{RunnerSelection, RunnerSelector};
 use spiral_core::scheduler::{self as scheduler, SchedItem};
@@ -265,6 +269,14 @@ pub struct RunnerConfig {
     /// layer wrote. `None` is no entry (and the resolution's ambient
     /// fallback, unless the factory table demands error).
     pub identity_settings: Option<spiral_core::git_identity::GitIdentity>,
+    /// The run's credential binding (issue #357): each target's
+    /// `credential_binding` from the factory definition, keyed by the
+    /// target's `owner/repo` the same map [`RunnerConfig::identity_targets`]
+    /// keys by. A target with no entry (or an empty one) carries no
+    /// binding — the credential resolution runs without a `RunOverride`
+    /// candidate, exactly as before the field existed; a binding present
+    /// arms the `RunOverride` candidate and the divergence warning.
+    pub credential_binding: BTreeMap<String, String>,
 }
 
 /// The agent-assignment rotation's configuration (issue #107): where
@@ -1775,6 +1787,74 @@ pub fn run_one(
         None => None,
     };
 
+    // The credential resolution (issue #357): which source funded the
+    // run, computed once the lease is held and the receipt confirmed —
+    // after both, so a refused lease or receipt leaves the item's trail
+    // empty, exactly as before. The candidates walk the contract's
+    // priority order: the factory's `credential_binding` (the run's own
+    // named binding, `run_override`) first, the leased credential
+    // (the daemon's store's answer, `saved_secret`) second, the ambient
+    // default (`environment_default`) last — the first that matches
+    // wins and no later source overrides it. The spans record the
+    // winning kind and the non-sensitive identifier only: never the
+    // secret value, by construction. A binding that names one
+    // credential and the resolution picks another spells a
+    // `credential_divergence_warning` — the visible record of the
+    // divergence, the two names and nothing else. The spans are
+    // stamped with `ts0` — the same instant the `run_started` span
+    // carries — plus a fixed half-second fraction, so the trace's
+    // chronological sort (by `ts`, then `id`) orders them after the
+    // start regardless of the hash tiebreak: the trail's order is the
+    // append order — the start leads, the resolution rides behind it.
+    let binding = config
+        .credential_binding
+        .get(&repo_full)
+        .map(|b| b.trim())
+        .filter(|b| !b.is_empty());
+    let leased_credential = config.proxy.as_ref().map(|proxy| {
+        pinned
+            .map(|p| p.credential.as_str())
+            .unwrap_or(&proxy.credential_id)
+            .to_string()
+    });
+    let mut candidates: Vec<CredentialCandidate> = Vec::new();
+    if let Some(binding) = binding {
+        candidates.push(CredentialCandidate::RunOverride {
+            identifier: binding.to_string(),
+        });
+    }
+    if let Some(credential) = leased_credential.as_deref() {
+        candidates.push(CredentialCandidate::SavedSecret {
+            identifier: credential.to_string(),
+        });
+    }
+    if candidates.is_empty() {
+        candidates.push(CredentialCandidate::EnvironmentDefault {
+            identifier: "ambient".to_string(),
+        });
+    }
+    let resolution = resolve_credential(&candidates, &ts0);
+    // The spans' stamp: `ts0` with a half-second fraction. Same
+    // second, later nanos — the store's sort is by `ts` then `id`, and
+    // the span ids are FNV hashes, so without the fraction the
+    // credential span could hash below the start and sort ahead of it
+    // (issue #357). `.5` is valid RFC 3339 (validate_ts takes the
+    // fraction) and orders after any whole-second `ts`.
+    let credential_ts = format!("{}.5+00:00", &ts0[..ts0.len() - 6]);
+    // The started span's `credential_source` attr (issue #357): the
+    // winning source kind, so the run's own record — and the fold that
+    // reads it — answers "where did this run's credential come from"
+    // without reading the trace. The ambient default is the pre-#357
+    // invisible case, spelled out here.
+    let credential_source = resolution
+        .as_ref()
+        .map(|r| r.source_kind.as_str().to_string())
+        .unwrap_or_else(|| {
+            CredentialSourceKind::EnvironmentDefault
+                .as_str()
+                .to_string()
+        });
+
     let version = &config.factory_version;
     // The fleet sandbox (issue #122): requested before the run goes
     // live, its TTL sized to the expected run (`run_minutes`, the
@@ -1949,7 +2029,49 @@ pub fn run_one(
     started
         .attrs
         .insert("identity_source".into(), json!(identity_source));
+    // The credential source (issue #357): where the run's credential
+    // came from — the resolution's winning source kind, the same answer
+    // the `credential_resolved` span carries. `environment_default`
+    // when nothing named one: the ambient default, spelled out so a run
+    // that resolved implicitly reads no differently from one that
+    // resolved by name.
+    started
+        .attrs
+        .insert("credential_source".into(), json!(credential_source));
     append(store, &started);
+    // The resolution's own spans (issue #357) ride behind the start:
+    // `run_started` still leads the trail, the `credential_resolved`
+    // (and any `credential_divergence_warning`) follow it — and a
+    // refused lease or receipt, which returned before any of this,
+    // leaves the item's trail empty.
+    if let Some(resolution) = &resolution {
+        append(
+            store,
+            &credential_resolved_span(
+                item,
+                run,
+                resolution.source_kind.as_str(),
+                &resolution.identifier,
+                &credential_ts,
+                &config.factory_version,
+            ),
+        );
+        if let Some(binding) = binding {
+            if binding != resolution.identifier {
+                append(
+                    store,
+                    &credential_divergence_warning_span(
+                        item,
+                        run,
+                        binding,
+                        resolution.source_kind.as_str(),
+                        &credential_ts,
+                        &config.factory_version,
+                    ),
+                );
+            }
+        }
+    }
 
     // In-flight visibility, warn-only like the daemon's apply.
     let _ = github.add_label(&repo_full, item.issue, &config.home.label);
