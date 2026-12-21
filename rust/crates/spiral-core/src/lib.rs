@@ -41,6 +41,7 @@ pub mod delivery;
 pub mod delivery_gaps;
 pub mod delivery_limits;
 pub mod diff_guard;
+pub mod display;
 pub mod dora;
 pub mod error_classification;
 pub mod evidence;
