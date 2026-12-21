@@ -33,6 +33,7 @@ pub mod cost;
 pub mod credential_resolution;
 pub mod credential_scopes;
 pub mod credential_session;
+pub mod credits;
 pub mod decide;
 pub mod defects;
 pub mod definition;
