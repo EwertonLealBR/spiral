@@ -70,6 +70,7 @@ const REDACTED_KEYS: [&str; 4] = ["url", "secret", "token", "hook_secret"];
 pub fn daemon_line_to_span(
     raw_line: &str,
     factory_version: &str,
+    environment: Option<&str>,
 ) -> Result<Option<Span>, SpanError> {
     if raw_line.trim().is_empty() {
         return Ok(None);
@@ -169,18 +170,20 @@ pub fn daemon_line_to_span(
     } else {
         (kind, span_id(DAEMON_SOURCE, raw_line))
     };
+    let mut span = Span::new(
+        id,
+        ts,
+        item.clone(),
+        run,
+        stage,
+        kind,
+        DAEMON_SOURCE,
+        factory_version,
+        attrs,
+    );
+    span.environment = environment.map(|s| s.to_string());
     Ok(Some(attributed(
-        Span::new(
-            id,
-            ts,
-            item.clone(),
-            run,
-            stage,
-            kind,
-            DAEMON_SOURCE,
-            factory_version,
-            attrs,
-        ),
+        span,
         &attribution::from_record(obj, item.as_ref()),
     )))
 }
@@ -205,7 +208,11 @@ fn attributed(mut span: Span, attribution: &Attribution) -> Span {
 /// from the canonical JSON of the row (object keys sorted), so a row
 /// re-recorded with the same content maps to the same span id and the
 /// store drops the duplicate (ADR-0001 D4).
-pub fn ledger_run_to_span(run_object: &Value, factory_version: &str) -> Option<Span> {
+pub fn ledger_run_to_span(
+    run_object: &Value,
+    factory_version: &str,
+    environment: Option<&str>,
+) -> Option<Span> {
     let obj = run_object.as_object()?;
     let ts_key = if usable_epoch(obj.get("ts_epoch")) {
         "ts_epoch"
@@ -245,6 +252,7 @@ pub fn ledger_run_to_span(run_object: &Value, factory_version: &str) -> Option<S
         factory_version,
         attrs,
     );
+    span.environment = environment.map(|s| s.to_string());
     // The ledger row is the run record (issue #106): it declares the
     // scope its usage costs are accounted at — the row's `cost_scope`
     // when the daemon spells one, the `workspace` default otherwise.
@@ -484,7 +492,7 @@ mod tests {
             "sender": {"login": "ci-bot", "id": 42, "type": "Bot"},
         })
         .to_string();
-        let span = match daemon_line_to_span(&line, "test") {
+        let span = match daemon_line_to_span(&line, "test", None) {
             Ok(Some(span)) => span,
             _ => panic!("the record must become a span"),
         };
@@ -519,7 +527,7 @@ mod tests {
             "action": "closed"
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
         assert_eq!(span.kind, "issue_closed");
@@ -542,7 +550,7 @@ mod tests {
             "action": "created"
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
         assert_eq!(span.kind, "queued");
@@ -565,7 +573,7 @@ mod tests {
             "issue_user": "someone"
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
         assert_eq!(span.source_identity.as_deref(), Some("github-bot-42"));
@@ -594,7 +602,7 @@ mod tests {
             "action": "created"
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
         assert!(span.source_identity.is_none());
@@ -621,7 +629,7 @@ mod tests {
             "repo": "masoudghanbarii/NyxProtocol",
             "issue": 50
         });
-        let span = ledger_run_to_span(&default_row, "test").expect("a row becomes a span");
+        let span = ledger_run_to_span(&default_row, "test", None).expect("a row becomes a span");
         assert_eq!(span.cost_scope.as_deref(), Some("workspace"));
 
         let item_scoped = json!({
@@ -632,7 +640,7 @@ mod tests {
             "issue": 50,
             "cost_scope": "item"
         });
-        let span = ledger_run_to_span(&item_scoped, "test").expect("a row becomes a span");
+        let span = ledger_run_to_span(&item_scoped, "test", None).expect("a row becomes a span");
         assert_eq!(
             span.cost_scope.as_deref(),
             Some("item"),
@@ -665,7 +673,7 @@ mod tests {
             }
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
 
@@ -708,7 +716,7 @@ mod tests {
             }
         })
         .to_string();
-        let span = daemon_line_to_span(&line, "test")
+        let span = daemon_line_to_span(&line, "test", None)
             .expect("parses")
             .expect("becomes a span");
 
