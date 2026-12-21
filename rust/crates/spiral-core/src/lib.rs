@@ -59,6 +59,7 @@ pub mod git_identity;
 pub mod governance;
 pub mod grouping;
 pub mod hooks;
+pub mod identity;
 pub mod ingest_daemon;
 pub mod intake;
 pub mod intake_registry;
