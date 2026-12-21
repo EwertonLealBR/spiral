@@ -11,6 +11,7 @@ pub mod checkpoint_store;
 pub mod corrupted;
 pub mod credentials;
 pub mod credentials_secure;
+pub mod credit_ledger;
 pub mod factory_files;
 pub mod factory_specs;
 pub mod health;
