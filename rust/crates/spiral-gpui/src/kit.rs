@@ -90,39 +90,53 @@ pub fn work_item_row(
     state: SharedString,
     live: bool,
 ) -> impl IntoElement {
-    div()
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(SPACE_S3))
         .h(px(32.0))
         .px(px(SPACE_S3))
-        .rounded(px(RADIUS_MD))
+        .border_b_1()
+        .border_color(rgb(BORDER));
+    if live {
+        row = row.child(div().w(px(3.0)).h_full().bg(rgb(GOLD400)));
+    }
+    row.child(
+        div()
+            .w(px(SPACE_S4))
+            .text_size(px(BODY_SIZE))
+            .text_color(rgb(if live { TEXT_SOFT } else { glyph_color }))
+            .child(glyph.clone()),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w(px(0.0))
+            .child(div().text_size(px(CODE_SIZE)).child(title))
+            .child(
+                div()
+                    .text_size(px(CAPTION_SIZE))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(meta),
+            ),
+    )
+    .child(label_badge(state, TEXT_SOFT))
+}
+
+/// Label-only status chip, for rows that already show the glyph.
+pub fn label_badge(label: SharedString, color: u32) -> impl IntoElement {
+    div()
+        .px(px(SPACE_S2))
+        .py(px(SPACE_S1))
+        .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(rgb(BORDER))
-        .when(live, |row| row.border_l(px(3.0)).border_color(rgb(GOLD400)))
-        .child(
-            div()
-                .w(px(16.0))
-                .text_size(px(BODY_SIZE))
-                .text_color(rgb(if live { TEXT_SOFT } else { glyph_color }))
-                .child(glyph.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(div().text_size(px(CODE_SIZE)).child(title))
-                .child(
-                    div()
-                        .text_size(px(CAPTION_SIZE))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(meta),
-                ),
-        )
-        .child(state_badge(glyph, state, TEXT_SOFT))
+        .text_size(px(CAPTION_SIZE))
+        .text_color(rgb(color))
+        .child(label)
 }
 
 /// Status is always glyph + label; the caller passes both together.
