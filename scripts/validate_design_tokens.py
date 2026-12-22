@@ -34,6 +34,11 @@ EXPECTED = {
         "gold900": "#3A2800", "onGold": "#1A1200",
         "success": "#86A98F", "warning": "#C9904F", "error": "#C96F63",
         "info": "#8B95A7",
+        # Window-chrome dots, read from the Kite title-bar frame. These are
+        # macOS traffic lights, not semantic status: the palette keeps its
+        # muted success/warning/error values for glyphs and chips.
+        "chromeClose": "#F87171", "chromeMinimize": "#FFC21A",
+        "chromeZoom": "#4ADE80",
     },
     "alpha": {"goldSelection": 0.14, "goldFocusRing": 0.25, "goldWash": 0.08},
     "font": {"display": "Space Grotesk", "ui": "Inter", "mono": "JetBrains Mono"},

@@ -14,12 +14,12 @@ use gpui_platform::application;
 use spiral_core::app::fleet;
 use spiral_core::span::ItemRef;
 use spiral_core::state::{ItemState, ItemView};
+use spiral_gpui::shell::{title_bar, TitleBarStatus};
 use std::collections::BTreeSet;
 
 use spiral_gpui::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, ERROR, FONT_MONO, FONT_UI, GOLD400,
-    GROUND, HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED,
-    TEXT_SOFT, WARNING,
+    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400, GROUND,
+    HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
 };
 
 struct Shell {
@@ -46,65 +46,6 @@ impl Shell {
             active: 0,
             items: vec![item],
         }
-    }
-
-    fn title_bar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .h(px(44.0))
-            .px(px(16.0))
-            .bg(rgb(SURFACE1))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(ERROR)))
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(WARNING)))
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(SUCCESS))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_5()
-                    .text_size(px(CODE_SIZE))
-                    .text_color(rgb(TEXT_SOFT))
-                    .child(div().text_color(rgb(TEXT)).child("Spiral"))
-                    .child("File")
-                    .child("Edit")
-                    .child("View")
-                    .child("Tab")
-                    .child("Blocks")
-                    .child("AI")
-                    .child("Drive")
-                    .child("Window")
-                    .child("Help"),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .mr_auto()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(340.0))
-                    .h(px(28.0))
-                    .rounded_md()
-                    .bg(rgb(SURFACE2))
-                    .text_size(px(LABEL_SIZE))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Search sessions, agents, files…"),
-            )
-            .child(
-                div()
-                    .text_size(px(LABEL_SIZE))
-                    .text_color(rgb(SUCCESS))
-                    .child("● stream healthy"),
-            )
     }
 
     fn tabs_panel(&self) -> impl IntoElement {
@@ -294,7 +235,10 @@ impl Render for Shell {
             .size_full()
             .bg(rgb(GROUND))
             .text_color(rgb(TEXT))
-            .child(self.title_bar())
+            .child(title_bar(TitleBarStatus::Diff {
+                added: 996,
+                removed: 104,
+            }))
             .child(
                 div()
                     .flex()

@@ -49,6 +49,11 @@ What changed since D15:
    - The engine runs with the window closed.
 5. **The screens are the Tier 1 frames in `docs/design/kite/README.md`**, in the order
    the Jira phases set. The D15 screen list is withdrawn.
+6. **Window-chrome colour is the one non-semantic palette exception.** The title bar's
+   three traffic lights use `chromeClose`, `chromeMinimize` and `chromeZoom`, tokenised
+   from the frame literals. They are macOS window controls, appear only in that bar, and
+   never encode work state. `success`/`warning`/`error`/`info` stay muted and are used
+   with a glyph and label everywhere else.
 
 ## 3. Amendments to ADR-0001
 

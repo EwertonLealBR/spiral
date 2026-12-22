@@ -26,6 +26,9 @@ pub const SUCCESS: u32 = 0x86A98F;
 pub const WARNING: u32 = 0xC9904F;
 pub const ERROR: u32 = 0xC96F63;
 pub const INFO: u32 = 0x8B95A7;
+pub const CHROME_CLOSE: u32 = 0xF87171;
+pub const CHROME_MINIMIZE: u32 = 0xFFC21A;
+pub const CHROME_ZOOM: u32 = 0x4ADE80;
 
 // Alpha (for gold washes and focus rings)
 pub const ALPHA_GOLD_SELECTION: f32 = 0.14;
