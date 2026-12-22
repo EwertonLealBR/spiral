@@ -1920,6 +1920,68 @@ fn group_payload_by_owner(options: &Options, payload: Value) -> Value {
     spiral_core::lifecycle::group_lifecycle(payload, "owner", &lookup)
 }
 
+/// GET /api/running_agents (issue #1709) — the single source of truth for
+/// the live active-agent count. One fold of the lifecycle payload's
+/// `in_flight` runs and `stream.health` plus the work-item state fold's
+/// running states, stamped with a monotonically increasing revision, so
+/// the egui count indicator, the agent sheet, and the CLI in-flight tables
+/// all read the same snapshot and can never disagree (pitfall 1). Never
+/// crash the server on bad data.
+fn api_running_agents(options: &Options) -> Vec<u8> {
+    let now = system_now_f64();
+    let body = match std::panic::catch_unwind(|| running_agents_payload(options, now)) {
+        Ok(p) => p,
+        Err(_) => serde_json::json!({
+            "revision": 0,
+            "count": 0,
+            "agents": [],
+            "stream_health": "unknown",
+            "built_at": now,
+            "error": "RuntimeError: running-agents build panicked",
+        }),
+    };
+    send(
+        200,
+        body.to_string().as_bytes(),
+        "application/json; charset=utf-8",
+    )
+}
+
+/// Fold the lifecycle payload and the work-item states into the running
+/// snapshot (issue #1709). Server layer: all I/O here; the fold is the
+/// pure [`spiral_core::running::RunningAgentSource::snapshot`]. The
+/// revision is served per-process from a single shared source so the
+/// endpoint's revision sequence is monotonic for every client.
+fn running_agents_payload(options: &Options, now: f64) -> Value {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REVISION: AtomicU64 = AtomicU64::new(0);
+    let revision = REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let lifecycle = collect_payload(options);
+    // The work-item states: fold each item's spans (the same read
+    // /api/workitems does) and keep only the running ones.
+    let mut states: Vec<(String, String)> = Vec::new();
+    if let Ok(store) = TraceStore::open(spiral_home()) {
+        if let Ok(items) = store.list_items() {
+            for item in items {
+                let trace = store.read_item(&item);
+                let view = spiral_core::state::fold(&trace.spans);
+                let Some(state) = view.state else { continue };
+                let Some(phase) = spiral_core::running::phase_of_state(state) else {
+                    continue;
+                };
+                let Some(agent_id) = view.item.as_ref().map(ToString::to_string) else {
+                    continue;
+                };
+                states.push((agent_id, phase.to_string()));
+            }
+        }
+    }
+    let snapshot = spiral_core::running::RunningAgentSource::new()
+        .snapshot_with_revision(revision, now, &lifecycle, &states);
+    snapshot.to_json()
+}
+
 /// GET /api/workitems (ADR-0001 F4) — never crash the server on bad data.
 ///
 /// The `?status=` filter (issue #189): one or more item-state words
@@ -9508,6 +9570,7 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
     };
     match (method, path) {
         ("GET", "/api/lifecycle") => resource_route("lifecycle"),
+        ("GET", "/api/running_agents") => resource_route("lifecycle"), // issue #1709: same data, one fold
         ("GET", "/api/workitems") => resource_route("workitems"),
         ("GET", "/api/scorecards") => resource_route("scorecards"),
         ("GET", "/api/experiments") => resource_route("experiments"),
@@ -11243,6 +11306,8 @@ fn handle_conn(
         }
     } else if path == "/api/lifecycle" {
         api_lifecycle(options, &query)
+    } else if path == "/api/running_agents" {
+        api_running_agents(options) // issue #1709
     } else if path == "/api/workitems" {
         // The field gate rides the caller's credential (issue #124):
         // every permission-mapped route computed one above, so the None

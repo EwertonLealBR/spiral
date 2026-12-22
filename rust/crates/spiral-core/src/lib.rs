@@ -127,6 +127,7 @@ pub mod runner;
 pub mod runner_image;
 pub mod runner_log;
 pub mod runner_resolve;
+pub mod running;
 pub mod scanner;
 pub mod schedule_edit;
 pub mod scheduler;
