@@ -483,6 +483,10 @@ reviewers = []
 # test_support module's guard/fresh-store/leak-assertion regressions add
 # 9 panicking calls (fixtures and verdicts only); every other limit is
 # untouched.
+# issue #1709: the ratchet moves for the live agent sheet — the running
+# snapshot fold's unit regressions and the agent-sheet UI tests add 5
+# panicking calls (test verdicts only; the production path is fail-soft).
+# Every other limit is untouched.
 # issue #207: the ratchet moves for the action catalog — the catalog's
 # dispatch-matrix regressions and the executor/endpoint tests add 27
 # panicking calls (test verdicts only); every other limit is untouched.
@@ -1009,10 +1013,13 @@ since = "2026-12-22T00:07:30Z"
 # Ratchet (#1775): panicking_calls 5964 -> 5983 for the commit-graph
 # route's contract regressions and fixtures; every other limit is
 # untouched.
+# Ratchet (#1709): panicking_calls 5983 -> 5988 for the live agent
+# sheet's running-snapshot regressions and the egui sheet tests; every
+# other limit is untouched.
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 5983
-since = "2026-12-22T00:07:30Z"
+limit = 5988
+since = "2026-12-22T05:00:00Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
