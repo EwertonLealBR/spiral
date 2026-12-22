@@ -31,7 +31,7 @@ path = "src/main.rs"
 spiral-core = { path = "../spiral-core" }
 # ADR-0002: the UI framework, pinned to one exact published version.
 gpui = { version = "=0.3.0", features = ["test-support"] }
-gpui_platform = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["test-support", "font-kit"] }
 # ADR-0002 D13: styled component library, wrapped behind our kit; screens
 # never import it directly.
 gpui-component = "=1.1.0"

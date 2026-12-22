@@ -4,8 +4,6 @@
 
 use std::error::Error;
 
-use image::GenericImageView;
-
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     let actual_path = args

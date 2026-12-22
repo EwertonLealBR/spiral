@@ -152,6 +152,8 @@ pub fn work_item_row(
 /// Label-only status chip, for rows that already show the glyph.
 pub fn label_badge(label: SharedString, color: u32) -> impl IntoElement {
     div()
+        .flex()
+        .items_center()
         .px(px(SPACE_S2))
         .py(px(SPACE_S1))
         .rounded(px(RADIUS_SM))
@@ -166,6 +168,9 @@ pub fn label_badge(label: SharedString, color: u32) -> impl IntoElement {
 /// Status is always glyph + label; the caller passes both together.
 pub fn state_badge(glyph: SharedString, label: SharedString, color: u32) -> impl IntoElement {
     div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_S1))
         .px(px(SPACE_S2))
         .py(px(SPACE_S1))
         .rounded(px(RADIUS_SM))
@@ -280,6 +285,9 @@ pub fn settings_row(
 /// An inline composer chip: path, branch, diff or state.
 pub fn composer_chip(glyph: SharedString, text: SharedString, warning: bool) -> impl IntoElement {
     div()
+        .flex()
+        .items_center()
+        .gap(px(SPACE_S1))
         .px(px(SPACE_S2))
         .py(px(SPACE_S1))
         .rounded(px(RADIUS_SM))

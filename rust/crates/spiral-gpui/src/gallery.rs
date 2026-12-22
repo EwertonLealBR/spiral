@@ -51,6 +51,7 @@ impl Render for Gallery {
                         div()
                             .flex()
                             .flex_row()
+                            .items_center()
                             .gap(px(SPACE_S3))
                             .child(state_badge("●".into(), "building".into(), GOLD400))
                             .child(state_badge("●".into(), "verifying".into(), 0x7DD3FC))
