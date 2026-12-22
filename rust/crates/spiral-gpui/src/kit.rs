@@ -12,10 +12,10 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CODE_SIZE, CONTROL_HEIGHT_MD, FONT_DISPLAY, FONT_MONO,
-    FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE, LABEL_WEIGHT, ON_GOLD,
-    RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED,
-    TEXT_SOFT, TITLE_WEIGHT, WARNING,
+    ALPHA_GOLD_WASH, BODY_SIZE, BORDER, BORDER_STRONG, CODE_SIZE, CONTROL_HEIGHT_MD, FONT_DISPLAY,
+    FONT_MONO, FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE, LABEL_WEIGHT,
+    ON_GOLD, RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT,
+    TEXT_MUTED, TEXT_SOFT, TITLE_WEIGHT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -104,7 +104,7 @@ pub fn work_item_row(
         .items_center()
         .border_b_1()
         .border_color(rgb(BORDER))
-        .when(live, |row| row.bg(gpui::rgba(0xFFC21A14)));
+        .when(live, |row| row.bg(rgb(GOLD400).opacity(ALPHA_GOLD_WASH)));
     if live {
         row = row.child(div().w(px(2.0)).h_full().bg(rgb(GOLD400)));
     }
