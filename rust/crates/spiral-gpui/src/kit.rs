@@ -14,8 +14,9 @@ use gpui::{div, px, rgb, SharedString};
 use crate::theme::{
     ALPHA_GOLD_WASH, BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, CONTROL_HEIGHT_MD,
     FONT_DISPLAY, FONT_MONO, FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE,
-    LABEL_WEIGHT, MICRO_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4,
-    SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, TITLE_WEIGHT, WARNING,
+    LABEL_WEIGHT, MICRO_FAMILY, MICRO_LINE, MICRO_SIZE, MICRO_WEIGHT, ON_GOLD, RADIUS_LG,
+    RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
+    TITLE_WEIGHT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -322,11 +323,10 @@ pub struct SessionTab {
     pub title: SharedString,
     pub shortcut: SharedString,
     pub detail: Option<SharedString>,
-    pub active: bool,
 }
 
 pub fn session_tab(tab: &SessionTab) -> impl IntoElement {
-    let mut card = div()
+    div()
         .flex()
         .flex_col()
         .py(px(10.0))
@@ -334,7 +334,7 @@ pub fn session_tab(tab: &SessionTab) -> impl IntoElement {
         .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(rgb(BORDER))
-        .bg(rgb(if tab.active { SURFACE2 } else { SURFACE1 }))
+        .bg(rgb(SURFACE2))
         .child(
             div()
                 .flex()
@@ -351,18 +351,17 @@ pub fn session_tab(tab: &SessionTab) -> impl IntoElement {
                         .text_color(rgb(TEXT_MUTED))
                         .child(tab.shortcut.clone()),
                 ),
-        );
-    if let Some(detail) = &tab.detail {
-        card = card.child(
-            div()
-                .mt(px(2.0))
-                .text_size(px(CAPTION_SIZE))
-                .font_weight(gpui::FontWeight(400.0))
-                .text_color(rgb(TEXT_MUTED))
-                .child(detail.clone()),
-        );
-    }
-    card
+        )
+        .when_some(tab.detail.clone(), |card, detail| {
+            card.child(
+                div()
+                    .mt(px(2.0))
+                    .text_size(px(CAPTION_SIZE))
+                    .font_weight(gpui::FontWeight(400.0))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(detail),
+            )
+        })
 }
 
 /// One agent row in the Fleet sidebar (SPR-2592): coloured status glyph,
@@ -381,7 +380,7 @@ pub fn fleet_agent_row(agent: &FleetAgent) -> impl IntoElement {
     let mut row = div()
         .flex()
         .flex_col()
-        .py(px(7.0))
+        .py(px(9.0))
         .px(px(10.0))
         .rounded(px(RADIUS_MD));
     if agent.active {
@@ -409,8 +408,10 @@ pub fn fleet_agent_row(agent: &FleetAgent) -> impl IntoElement {
             )
             .child(
                 div()
-                    .font_family(FONT_MONO)
+                    .font_family(MICRO_FAMILY)
+                    .font_weight(gpui::FontWeight(MICRO_WEIGHT as f32))
                     .text_size(px(MICRO_SIZE))
+                    .line_height(px(MICRO_LINE))
                     .text_color(rgb(TEXT_MUTED))
                     .child(agent.shortcut.clone()),
             ),

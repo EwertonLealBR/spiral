@@ -3,7 +3,7 @@ issue: 2955
 pr: 2955
 area: ui
 status: shipped
-date: 2026-12-22
+date: 2026-12-23
 ---
 # The GPUI shell has its session tabs and Fleet sidebar
 

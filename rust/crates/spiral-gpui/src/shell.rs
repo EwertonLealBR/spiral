@@ -13,10 +13,10 @@ use gpui::{div, px, rgb, SharedString};
 
 use crate::kit::{fleet_agent_row, session_tab, FleetAgent, SessionTab};
 use crate::theme::{
-    BORDER, BORDER_STRONG, CAPTION_SIZE, CHROME_CLOSE, CHROME_MINIMIZE, CHROME_ZOOM, CODE_SIZE,
-    ERROR, FONT_MONO, FONT_UI, GROUND, LABEL_SIZE, MICRO_SIZE, RADIUS_MD, SIDEBAR_TITLE_SIZE,
-    SPACE_S2, SPACE_S4, SUCCESS, SURFACE1, SURFACE2, SURFACE3, TEXT, TEXT_MUTED, TEXT_SOFT,
-    TITLE_WEIGHT,
+    BADGE_FAMILY, BADGE_LINE, BADGE_SIZE, BADGE_WEIGHT, BORDER, BORDER_STRONG, CAPTION_SIZE,
+    CHROME_CLOSE, CHROME_MINIMIZE, CHROME_ZOOM, CODE_SIZE, ERROR, FONT_MONO, FONT_UI, GROUND,
+    LABEL_SIZE, RADIUS_MD, SIDEBAR_TITLE_SIZE, SPACE_S2, SPACE_S4, SUCCESS, SURFACE1, SURFACE2,
+    SURFACE3, TEXT, TEXT_MUTED, TEXT_SOFT, TITLE_WEIGHT,
 };
 
 const MENUS: [&str; 9] = [
@@ -231,8 +231,10 @@ pub fn fleet_sidebar(
                         .px(px(6.0))
                         .rounded(px(4.0))
                         .bg(rgb(SURFACE3))
-                        .text_size(px(MICRO_SIZE))
-                        .font_weight(gpui::FontWeight(700.0))
+                        .font_family(BADGE_FAMILY)
+                        .text_size(px(BADGE_SIZE))
+                        .line_height(px(BADGE_LINE))
+                        .font_weight(gpui::FontWeight(BADGE_WEIGHT as f32))
                         .text_color(rgb(TEXT_SOFT))
                         .child(format!("{} agents", agents.len())),
                 ),
@@ -240,7 +242,7 @@ pub fn fleet_sidebar(
         .child(
             div()
                 .mt(px(8.0))
-                .py(px(8.0))
+                .py(px(9.0))
                 .px(px(12.0))
                 .rounded(px(RADIUS_MD))
                 .border_1()
@@ -248,7 +250,6 @@ pub fn fleet_sidebar(
                 .bg(rgb(SURFACE2))
                 .font_family(FONT_MONO)
                 .text_size(px(LABEL_SIZE))
-                .line_height(px(12.0))
                 .text_color(rgb(TEXT_MUTED))
                 .child("⌕ Search agents…"),
         );
@@ -301,13 +302,11 @@ impl Render for TabsPanelPreview {
             title: "● New agent conversation".into(),
             shortcut: "⌘1".into(),
             detail: Some("⎇ master".into()),
-            active: true,
         };
         let settings = SessionTab {
             title: "⚙ Settings".into(),
             shortcut: "⌘2".into(),
             detail: None,
-            active: false,
         };
         div()
             .flex()

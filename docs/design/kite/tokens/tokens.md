@@ -3,7 +3,7 @@
 Exported from the Kite design system **Spiral** (`2d4b92d2-c3f8-4647-8317-12961a584067`),
 collection `Spiral`, mode `dark` only. Kite exposes 44 variables; `design/tokens.json` adds
 elevation, `control.minTouch` and three window-chrome colours read from the
-title-bar frame (`chromeClose`, `chromeMinimize`, `chromeZoom`). 7 text styles.
+title-bar frame (`chromeClose`, `chromeMinimize`, `chromeZoom`). 10 text styles.
 
 `design/tokens.json` is the token source of truth (SPR-2586). This file mirrors it;
 Kite's design system mirrors both. If they diverge, `design/tokens.json` wins and the Kite
@@ -101,7 +101,7 @@ system is corrected.
 
 List row height is 32px; panel padding 16px.
 
-## Text styles (9)
+## Text styles (10)
 
 | Style | Size / line height | Family | Weight |
 |---|---|---|---|
@@ -112,7 +112,8 @@ List row height is 32px; panel padding 16px.
 | Label | 12 / 16 | Inter | 500 |
 | Caption | 11 / 14 | Inter | 500 |
 | Code | 13 / 20 | JetBrains Mono | 400 |
-| Micro | 10 / 14 | Inter | 500 |
+| Micro | 10 / 14 | JetBrains Mono | 400 |
+| Badge | 10 / 14 | Inter | 700 |
 | Sidebar title | 15 / 20 | Space Grotesk | 700 |
 
 ## Alpha

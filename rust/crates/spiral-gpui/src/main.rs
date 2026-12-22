@@ -29,7 +29,6 @@ struct Shell {
     status: Option<TitleBarStatus>,
     branch: Option<SharedString>,
     tabs: Vec<SharedString>,
-    active: usize,
     items: Vec<ItemView>,
 }
 
@@ -50,7 +49,6 @@ impl Shell {
             status,
             branch,
             tabs: vec!["New agent conversation".into(), "Settings".into()],
-            active: 0,
             items: vec![item],
         }
     }
@@ -194,17 +192,14 @@ impl Render for Shell {
                                 .branch
                                 .as_ref()
                                 .map(|branch| format!("⎇ {branch}").into()),
-                            active: self.active == 0,
                         };
                         let settings = SessionTab {
                             title: "⚙ Settings".into(),
                             shortcut: "⌘2".into(),
                             detail: None,
-                            active: self.active == 1,
                         };
                         tabs_panel(&session, &settings)
                     })
-                    .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)))
                     .child(self.work_items()),
             )
     }
