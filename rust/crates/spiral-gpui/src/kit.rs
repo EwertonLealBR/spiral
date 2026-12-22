@@ -11,9 +11,9 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, GOLD400, HEADING_SIZE, LABEL_SIZE,
-    ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1,
-    SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
+    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400,
+    HEADING_SIZE, LABEL_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1, SPACE_S2,
+    SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -94,9 +94,7 @@ pub fn work_item_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(SPACE_S3))
         .h(px(32.0))
-        .px(px(SPACE_S3))
         .border_b_1()
         .border_color(rgb(BORDER));
     if live {
@@ -104,26 +102,43 @@ pub fn work_item_row(
     }
     row.child(
         div()
-            .w(px(SPACE_S4))
-            .text_size(px(BODY_SIZE))
-            .text_color(rgb(if live { TEXT_SOFT } else { glyph_color }))
-            .child(glyph.clone()),
-    )
-    .child(
-        div()
             .flex()
-            .flex_col()
+            .flex_row()
+            .items_center()
+            .gap(px(SPACE_S3))
+            .px(px(14.0))
             .flex_1()
-            .min_w(px(0.0))
-            .child(div().text_size(px(CODE_SIZE)).child(title))
             .child(
                 div()
-                    .text_size(px(CAPTION_SIZE))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child(meta),
-            ),
+                    .w(px(SPACE_S4))
+                    .font_family(FONT_UI)
+                    .text_size(px(BODY_SIZE))
+                    .text_color(rgb(if live { TEXT_SOFT } else { glyph_color }))
+                    .child(glyph),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_size(px(CODE_SIZE))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(CAPTION_SIZE))
+                            .text_color(rgb(TEXT_MUTED))
+                            .child(meta),
+                    ),
+            )
+            .child(label_badge(state, TEXT_SOFT)),
     )
-    .child(label_badge(state, TEXT_SOFT))
 }
 
 /// Label-only status chip, for rows that already show the glyph.
@@ -134,6 +149,7 @@ pub fn label_badge(label: SharedString, color: u32) -> impl IntoElement {
         .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(rgb(BORDER))
+        .font_family(FONT_MONO)
         .text_size(px(CAPTION_SIZE))
         .text_color(rgb(color))
         .child(label)
@@ -147,6 +163,7 @@ pub fn state_badge(glyph: SharedString, label: SharedString, color: u32) -> impl
         .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(rgb(BORDER))
+        .font_family(FONT_MONO)
         .text_size(px(CAPTION_SIZE))
         .text_color(rgb(color))
         .child(glyph)
