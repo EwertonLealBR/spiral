@@ -64,7 +64,8 @@ Tokens are in [`tokens/tokens.md`](tokens/tokens.md); machine-readable mapping i
 ## Snapshots
 
 `snapshots/gallery.png` is the approved headless baseline for the component gallery
-(SPR-2590), not a Kite export. Regenerate into a temp file with
+(SPR-2590), not a Kite export. `snapshots/gallery.before-font-colour.png` is kept as the
+before image for the font/colour gate. Regenerate into a temp file with
 `cargo run --bin snapshot` in `rust/crates/spiral-gpui`; after the owner approves the
 image, copy it over `snapshots/gallery.png`.
 
