@@ -18,6 +18,9 @@ use std::collections::BTreeSet;
 
 mod theme;
 
+#[allow(dead_code)] // the gallery consumes the full kit in SPR-2590
+mod kit;
+
 use theme::{
     BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, ERROR, GOLD400, GROUND,
     HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
