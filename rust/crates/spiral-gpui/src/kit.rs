@@ -11,9 +11,9 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400,
-    HEADING_SIZE, LABEL_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1, SPACE_S2,
-    SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
+    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_DISPLAY, FONT_MONO, FONT_UI,
+    GOLD400, HEADING_SIZE, LABEL_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1,
+    SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -30,6 +30,8 @@ pub fn panel(title: Option<SharedString>, body: impl IntoElement) -> impl IntoEl
     if let Some(title) = title {
         panel = panel.child(
             div()
+                .font_family(FONT_DISPLAY)
+                .font_weight(gpui::FontWeight::BOLD)
                 .text_size(px(HEADING_SIZE))
                 .text_color(rgb(TEXT))
                 .child(title),
@@ -60,11 +62,14 @@ pub fn tab_card(
             .flex()
             .flex_row()
             .justify_between()
+            .font_family(FONT_UI)
+            .font_weight(gpui::FontWeight::MEDIUM)
             .text_size(px(CODE_SIZE))
             .text_color(rgb(TEXT))
             .child(title)
             .child(
                 div()
+                    .font_family(FONT_MONO)
                     .text_size(px(CAPTION_SIZE))
                     .text_color(rgb(TEXT_MUTED))
                     .child(shortcut),
@@ -185,6 +190,8 @@ pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
         .px(px(SPACE_S3))
         .py(px(SPACE_S2))
         .rounded(px(RADIUS_MD))
+        .font_family(FONT_UI)
+        .font_weight(gpui::FontWeight::MEDIUM)
         .text_size(px(LABEL_SIZE));
     match kind {
         ButtonKind::Primary => {
@@ -247,7 +254,13 @@ pub fn settings_row(
                 .flex()
                 .flex_col()
                 .flex_1()
-                .child(div().text_size(px(CODE_SIZE)).child(label))
+                .child(
+                    div()
+                        .font_family(FONT_UI)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_size(px(CODE_SIZE))
+                        .child(label),
+                )
                 .when_some(description, |col, description| {
                     col.child(
                         div()
