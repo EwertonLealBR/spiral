@@ -5124,6 +5124,68 @@ fn repo_checkout_for(home: &Path, item: &ItemRef) -> Option<PathBuf> {
     runner_home.repos.get(&key).map(PathBuf::from)
 }
 
+/// The environment-eligibility route of issue #1699: `GET
+/// /api/items/<item>/eligibility` — the assignment map's why and
+/// where, read back from the trace. The response carries the item's
+/// whole eligibility history: every environment evaluation (verdict,
+/// machine-checkable reason code, human-readable message, the
+/// observed values the verdict rested on, and the evaluation
+/// timestamp), every superseded record marked stale so a
+/// failing-then-recovering scratch root reads as history and never
+/// rewritten away, and every fallback decision (the rejected
+/// environment, its reason, and the chosen replacement). The
+/// workitems payload already serialises the same fields through
+/// `ItemView`; this endpoint is the focused read for a single item —
+/// the same shape, so a client that reads either gets one contract.
+fn api_item_eligibility(options: &Options, item_text: &str) -> Vec<u8> {
+    let json = |code: u16, value: Value| {
+        send(
+            code,
+            value.to_string().as_bytes(),
+            "application/json; charset=utf-8",
+        )
+    };
+    let item = match ItemRef::parse(item_text) {
+        Ok(item) => item,
+        Err(e) => {
+            return json(
+                400,
+                serde_json::json!({"error": "bad_item", "message": format!("{item_text}: {e}")}),
+            )
+        }
+    };
+    let home = resolve_home(options);
+    let store = match TraceStore::open(&home) {
+        Ok(store) => store,
+        Err(e) => {
+            return json(
+                500,
+                serde_json::json!({"error": "trace_store", "message": format!("{e}")}),
+            )
+        }
+    };
+    let trace = store.read_item(&item);
+    let view = spiral_core::state::fold(&trace.spans);
+    let evaluations: Vec<Value> = view
+        .eligibility_evaluations
+        .iter()
+        .map(|evaluation| serde_json::to_value(evaluation).unwrap_or(Value::Null))
+        .collect();
+    let fallbacks: Vec<Value> = view
+        .fallbacks
+        .iter()
+        .map(|fallback| serde_json::to_value(fallback).unwrap_or(Value::Null))
+        .collect();
+    json(
+        200,
+        serde_json::json!({
+            "item": item_text,
+            "evaluations": evaluations,
+            "fallbacks": fallbacks,
+        }),
+    )
+}
+
 /// The worktree directory the runner wires for an issue number: the
 /// `<repo>/wt/<worktree-name>` layout of the agent's worktree wiring.
 fn worktree_dir_for(repo: &Path, issue: u64) -> PathBuf {
@@ -9432,7 +9494,7 @@ pub const DASHBOARD_CREDENTIAL_ID: &str = "dashboard";
 /// plus its retry button, the real-time stream, the provenance fields
 /// the work-item cards render, and the API contract's manifest
 /// (issue #292).
-pub const DASHBOARD_SCOPES: [&str; 40] = [
+pub const DASHBOARD_SCOPES: [&str; 41] = [
     "read:lifecycle",
     "read:workitems",
     "read:scorecards",
@@ -9519,6 +9581,10 @@ pub const DASHBOARD_SCOPES: [&str; 40] = [
     // The worktree graph reader (issue #1775): the commit graph of one
     // work item's worktree, read-only and bounded.
     "read:graph",
+    // The environment-eligibility reader (issue #1699): the assignment
+    // map's evaluation records and fallback decisions of one work item,
+    // read-only — the trace's eligibility half, served as JSON.
+    "read:eligibility",
 ];
 
 /// The credential a request's headers present (issue #124): scope
@@ -10031,6 +10097,20 @@ pub fn route_permission(method: &str, path: &str, query: &str) -> Option<RoutePe
                 return Some(RoutePermission {
                     action: "read",
                     resource: "graph",
+                    item: Some(item),
+                    stream: false,
+                    field_scope: false,
+                });
+            }
+            // The environment-eligibility route of issue #1699: one work
+            // item's evaluation records and fallback decisions — the
+            // assignment map's why and where — a dedicated read scope
+            // (`read:eligibility`) covers it, item-scoped like the other
+            // reads.
+            if let Some(item) = item_segment(path, "/api/items/", "/eligibility") {
+                return Some(RoutePermission {
+                    action: "read",
+                    resource: "eligibility",
                     item: Some(item),
                     stream: false,
                     field_scope: false,
@@ -11407,6 +11487,8 @@ fn handle_conn(
         api_task_chat_get(options, &item) // issue #187
     } else if let Some(item) = item_segment(&path, "/api/items/", "/graph") {
         api_item_graph(options, &item) // issue #1775
+    } else if let Some(item) = item_segment(&path, "/api/items/", "/eligibility") {
+        api_item_eligibility(options, &item) // issue #1699
     } else if path == "/api/triggers" {
         api_triggers(options) // issue #131
     } else if path == "/api/corrupted_items" {

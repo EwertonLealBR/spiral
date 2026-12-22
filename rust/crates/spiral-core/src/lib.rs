@@ -45,6 +45,7 @@ pub mod delivery_limits;
 pub mod diff_guard;
 pub mod display;
 pub mod dora;
+pub mod eligibility;
 pub mod error_classification;
 pub mod evidence;
 pub mod experiment;
