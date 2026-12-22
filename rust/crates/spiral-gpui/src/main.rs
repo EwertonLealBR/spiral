@@ -18,8 +18,8 @@ use std::collections::BTreeSet;
 mod theme;
 
 use theme::{
-    BODY_SIZE, BORDER, CAPTION_SIZE, CODE_SIZE, ERROR, GOLD400, GROUND, HEADING_SIZE, LABEL_SIZE,
-    SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
+    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, ERROR, GOLD400, GROUND,
+    HEADING_SIZE, LABEL_SIZE, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
 };
 
 struct Shell {
@@ -63,7 +63,7 @@ impl Shell {
                     .flex_row()
                     .gap_2()
                     .child(div().size(px(12.0)).rounded_full().bg(rgb(ERROR)))
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(GOLD400)))
+                    .child(div().size(px(12.0)).rounded_full().bg(rgb(WARNING)))
                     .child(div().size(px(12.0)).rounded_full().bg(rgb(SUCCESS))),
             )
             .child(
@@ -137,8 +137,9 @@ impl Shell {
                 .rounded_md()
                 .bg(rgb(if active { SURFACE2 } else { SURFACE1 }));
             if active {
-                // The one gold element in this view: the selected tab's edge.
-                card = card.border_l(px(3.0)).border_color(rgb(GOLD400));
+                // Selection uses a neutral edge; the view's single gold element is
+                // the live building glyph below.
+                card = card.border_l(px(3.0)).border_color(rgb(BORDER_STRONG));
             }
             card = card.child(
                 div()
