@@ -1,13 +1,15 @@
 //! Shell chrome shared by every screen (SPR-2591).
 //!
 //! The title bar is the only copy of the window chrome in the app; screens
-//! choose what the right-hand status slot shows. The frame has two variants:
-//! main screens show the working-tree diff (`+996 -104`), Fleet screens show
-//! stream health. The Fleet sidebar footer carries the "ingest 2s ago" line;
-//! the title bar keeps the frame's shorter stream label.
+//! choose what the right-hand status slot shows. Main frames show the
+//! working-tree diff (`+996 -104`); Fleet frames show stream health. The
+//! Fleet footer carries the "ingest 2s ago" line (SPR-2592); the title bar
+//! only carries the frame's `● stream healthy`.
+
+use std::process::Command;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb, SharedString};
+use gpui::{div, px, rgb};
 
 use crate::theme::{
     BORDER, CHROME_CLOSE, CHROME_MINIMIZE, CHROME_ZOOM, CODE_SIZE, ERROR, FONT_UI, GROUND,
@@ -24,15 +26,12 @@ const MENUS: [&str; 9] = [
 pub enum TitleBarStatus {
     /// Working-tree changes: additions in success, deletions in error.
     Diff { added: u32, removed: u32 },
-    /// Background ingest health, with the frame's optional ingest age.
-    Stream {
-        healthy: bool,
-        last_ingest: Option<SharedString>,
-    },
+    /// Background ingest health, exactly as the Fleet frame draws it.
+    Stream,
 }
 
 /// Window title bar: traffic lights, menus, centered global search, status.
-pub fn title_bar(status: TitleBarStatus) -> impl IntoElement {
+pub fn title_bar(status: Option<TitleBarStatus>) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -87,7 +86,7 @@ pub fn title_bar(status: TitleBarStatus) -> impl IntoElement {
                 .text_color(rgb(TEXT_MUTED))
                 .child("Search sessions, agents, files…"),
         )
-        .child(status_slot(status))
+        .when_some(status, |bar, status| bar.child(status_slot(status)))
 }
 
 fn status_slot(status: TitleBarStatus) -> impl IntoElement {
@@ -104,38 +103,51 @@ fn status_slot(status: TitleBarStatus) -> impl IntoElement {
             .text_color(rgb(TEXT_SOFT))
             .child(div().text_color(rgb(SUCCESS)).child(format!("+{added}")))
             .child(div().text_color(rgb(ERROR)).child(format!("-{removed}"))),
-        TitleBarStatus::Stream {
-            healthy,
-            last_ingest,
-        } => {
-            let (glyph, label, color) = if healthy {
-                ("●", "stream healthy", SUCCESS)
-            } else {
-                ("●", "stream offline", ERROR)
-            };
-            let slot = slot
-                .text_color(rgb(color))
-                .child(div().child(format!("{glyph} {label}")));
-            match last_ingest {
-                Some(age) => slot.child(
-                    div()
-                        .text_color(rgb(TEXT_SOFT))
-                        .child(format!("· ingest {age}")),
-                ),
-                None => slot,
-            }
-        }
+        TitleBarStatus::Stream => slot.text_color(rgb(SUCCESS)).child("● stream healthy"),
     }
+}
+
+/// The current repository's working-tree diff, read once at startup with
+/// `git diff --numstat HEAD`. Returns `None` outside a repository or when
+/// git cannot report; the bar then leaves the slot empty rather than invent
+/// a count.
+pub fn working_tree_diff() -> Option<TitleBarStatus> {
+    let output = Command::new("git")
+        .args(["diff", "--numstat", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let (added, removed) = parse_numstat(&String::from_utf8_lossy(&output.stdout));
+    Some(TitleBarStatus::Diff { added, removed })
+}
+
+/// Sum `--numstat` rows. Binary rows use `-`, which counts as zero lines.
+fn parse_numstat(text: &str) -> (u32, u32) {
+    let mut added = 0u32;
+    let mut removed = 0u32;
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(add), Some(del)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        added = added.saturating_add(add.parse().unwrap_or(0));
+        removed = removed.saturating_add(del.parse().unwrap_or(0));
+    }
+    (added, removed)
 }
 
 /// Snapshot subject: one title-bar state at the top of the window.
 pub struct TitleBarPreview {
-    pub status: TitleBarStatus,
+    pub status: Option<TitleBarStatus>,
 }
 
 impl TitleBarPreview {
     pub fn new(status: TitleBarStatus) -> Self {
-        Self { status }
+        Self {
+            status: Some(status),
+        }
     }
 }
 
@@ -151,5 +163,21 @@ impl Render for TitleBarPreview {
             .size_full()
             .bg(rgb(GROUND))
             .child(title_bar(self.status.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_numstat;
+
+    #[test]
+    fn numstat_sums_text_and_ignores_binary_rows() {
+        let text = "12\t3\tsrc/main.rs\n-\t-\tassets/logo.png\n4\t0\tREADME.md\n";
+        assert_eq!(parse_numstat(text), (16, 3));
+    }
+
+    #[test]
+    fn numstat_empty_is_zero() {
+        assert_eq!(parse_numstat(""), (0, 0));
     }
 }

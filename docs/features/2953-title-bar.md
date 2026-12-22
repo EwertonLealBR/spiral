@@ -7,7 +7,8 @@ date: 2026-12-22
 ---
 # The GPUI shell shows its title bar
 
-The GPUI app now opens with the Spiral title bar: window controls, the
-global search field, and a status slot that shows working-tree diff counts
-on main screens or stream health on Fleet screens. Both variants render from
-the shared design tokens, so the bar matches every screen that follows.
+The GPUI app opens with the Spiral title bar: traffic lights, menus, the
+global search field, and the current repository's working-tree line counts
+(additions in success, deletions in error). The bar also defines the
+frame-faithful stream-health slot that the Fleet screen uses when its layout
+lands in SPR-2592.

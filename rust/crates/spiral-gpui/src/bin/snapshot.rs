@@ -7,7 +7,7 @@
 //!
 //! The default subject is the component gallery. `title-bar` renders the
 //! main-screen diff variant; `title-bar-stream` renders the Fleet stream
-//! variant with an ingest age.
+//! variant as the Fleet frame draws it.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -72,12 +72,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Subject::StreamBar => {
             let handle = cx.open_window(size(px(1440.0), px(900.0)), |_, cx| {
-                cx.new(|_| {
-                    TitleBarPreview::new(TitleBarStatus::Stream {
-                        healthy: true,
-                        last_ingest: Some("2s ago".into()),
-                    })
-                })
+                cx.new(|_| TitleBarPreview::new(TitleBarStatus::Stream))
             })?;
             cx.run_until_parked();
             cx.capture_screenshot(handle.into())?

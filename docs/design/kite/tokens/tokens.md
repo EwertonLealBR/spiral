@@ -2,7 +2,8 @@
 
 Exported from the Kite design system **Spiral** (`2d4b92d2-c3f8-4647-8317-12961a584067`),
 collection `Spiral`, mode `dark` only. Kite exposes 44 variables; `design/tokens.json` adds
-elevation and `control.minTouch`. 7 text styles.
+elevation, `control.minTouch` and three window-chrome colours read from the
+title-bar frame (`chromeClose`, `chromeMinimize`, `chromeZoom`). 7 text styles.
 
 `design/tokens.json` is the token source of truth (SPR-2586). This file mirrors it;
 Kite's design system mirrors both. If they diverge, `design/tokens.json` wins and the Kite
@@ -31,7 +32,7 @@ system is corrected.
 - Tier rule: Tier 1 frames are build spec; Tier 2/3 (billing, referrals, teams, cloud)
   are reference anatomy only.
 
-## Color (21)
+## Color (24)
 
 | Token | CSS variable | Value |
 |---|---|---|
@@ -56,6 +57,9 @@ system is corrected.
 | color/warning | `--color-warning` | `#C9904F` |
 | color/error | `--color-error` | `#C96F63` |
 | color/info | `--color-info` | `#8B95A7` |
+| color/chromeClose | `--color-chromeclose` | `#F87171` |
+| color/chromeMinimize | `--color-chromeminimize` | `#FFC21A` |
+| color/chromeZoom | `--color-chromezoom` | `#4ADE80` |
 
 ## Fonts (3)
 
