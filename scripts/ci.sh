@@ -101,6 +101,16 @@ check_clippy() { ( cd rust && cargo clippy --workspace --all-targets -- -D warni
 check_tests() { ( cd rust && cargo test --workspace ); }
 
 have_gpui() { [ -f rust/crates/spiral-gpui/Cargo.toml ]; }
+check_snapshot() {
+  # The headless renderer is Metal on macOS; elsewhere the check is skipped.
+  if [ "$(uname -s)" != "Darwin" ]; then
+    echo "snapshot diff skipped: needs macOS/Metal"
+    return 0
+  fi
+  ( cd rust/crates/spiral-gpui \
+      && cargo run -q --bin snapshot -- /tmp/spiral-gallery.actual.png \
+      && cargo run -q --bin snapshot_diff -- /tmp/spiral-gallery.actual.png ../../../docs/design/kite/snapshots/gallery.png 0.5 )
+}
 check_tokens() {
   python3 scripts/gen_tokens.py --check || return 1
   python3 scripts/gen_tokens.py --audit-hex || return 1
@@ -191,6 +201,7 @@ run_full() {
       step "gpui clippy" check_gpui_clippy
       step "gpui tests" check_gpui_tests
       step "gpui lockfile" check_gpui_lockfile
+      step "gallery snapshot" check_snapshot
     fi
     if [ -f rust/crates/spiral-core/src/factory.rs ]; then
       step "factory definition check" check_factory_cli
