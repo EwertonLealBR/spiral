@@ -427,33 +427,56 @@ impl Render for TitleBarPreview {
     }
 }
 
-fn state_parts(state: Option<ItemState>) -> (&'static str, &'static str, u32) {
+fn state_parts(state: Option<ItemState>) -> (&'static str, String, u32) {
+    let Some(state) = state else {
+        return ("○", "—".to_string(), TEXT_MUTED);
+    };
+    let color = match state {
+        ItemState::Planning | ItemState::Building => crate::theme::GOLD400,
+        ItemState::Verifying => crate::theme::INFO,
+        ItemState::Seen
+        | ItemState::Queued
+        | ItemState::ReviewPending
+        | ItemState::Partial
+        | ItemState::AwaitingInput => TEXT_MUTED,
+        ItemState::Merged
+        | ItemState::Released
+        | ItemState::Live
+        | ItemState::Closed
+        | ItemState::Answered
+        | ItemState::Archived => SUCCESS,
+        ItemState::Failed | ItemState::RolledBack => ERROR,
+        ItemState::Parked | ItemState::Interrupted => crate::theme::WARNING,
+    };
+    (
+        spiral_core::app::glyph(state),
+        state.as_name().replace('_', " "),
+        color,
+    )
+}
+
+/// Position on the frame's linear lifecycle; `None` for states that leave
+/// the linear flow (failure, park, checkpoint, archive, terminal variants).
+fn stage_rank(state: Option<ItemState>) -> Option<usize> {
     match state {
-        Some(ItemState::Queued) => ("○", "queued", TEXT_MUTED),
-        Some(ItemState::Building) => ("●", "building", crate::theme::GOLD400),
-        Some(ItemState::Verifying) => ("●", "verifying", crate::theme::INFO),
-        Some(ItemState::ReviewPending) => ("○", "review pending", crate::theme::INFO),
-        Some(ItemState::Merged) => ("✓", "merged", SUCCESS),
-        Some(ItemState::Released) => ("✓", "released", SUCCESS),
-        Some(ItemState::Failed) => ("⚡", "failed", ERROR),
-        Some(ItemState::Parked) => ("⚡", "parked", crate::theme::WARNING),
-        _ => ("○", "seen", TEXT_MUTED),
+        Some(ItemState::Queued) => Some(0),
+        Some(ItemState::Building) => Some(2),
+        Some(ItemState::Verifying) => Some(3),
+        Some(ItemState::ReviewPending) => Some(4),
+        Some(ItemState::Merged) => Some(5),
+        Some(ItemState::Released) => Some(6),
+        _ => None,
     }
 }
 
-fn stage_rank(state: Option<ItemState>) -> usize {
-    match state {
-        Some(ItemState::Building) => 1,
-        Some(ItemState::Verifying) => 2,
-        Some(ItemState::ReviewPending) => 3,
-        Some(ItemState::Merged) => 4,
-        Some(ItemState::Released) => 5,
-        _ => 0,
-    }
+/// A work row: the core view plus the title the screen already has.
+pub struct WorkItemRow {
+    pub view: ItemView,
+    pub title: SharedString,
 }
 
 /// Work-items zone: header plus the kit row for each item.
-pub fn work_items_panel(items: &[ItemView], active: usize) -> impl IntoElement {
+pub fn work_items_panel(rows: &[WorkItemRow], active: usize) -> impl IntoElement {
     let mut panel = div()
         .flex()
         .flex_col()
@@ -479,17 +502,25 @@ pub fn work_items_panel(items: &[ItemView], active: usize) -> impl IntoElement {
                         .text_size(px(SIDEBAR_TITLE_SIZE))
                         .child("Work items"),
                 )
-                .child(
-                    div()
-                        .font_family(FONT_MONO)
-                        .text_size(px(CAPTION_SIZE))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(format!("{} items", items.len())),
-                ),
+                .child(div().flex().flex_row().gap(px(8.0)).children(
+                    ["All stages ⌄", "Sort: stage ⌄", "+ Assign"].map(|label| {
+                        div()
+                            .py(px(4.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .font_family(FONT_MONO)
+                            .text_size(px(CAPTION_SIZE))
+                            .text_color(rgb(TEXT_SOFT))
+                            .child(label)
+                    }),
+                )),
         );
-    for (index, view) in items.iter().enumerate() {
-        let (glyph, label, color) = state_parts(view.state);
-        let issue = view
+    for (index, row) in rows.iter().enumerate() {
+        let (glyph, label, color) = state_parts(row.view.state);
+        let issue = row
+            .view
             .item
             .as_ref()
             .map(|item| format!("{}/{}#{}", item.owner, item.repo, item.issue))
@@ -497,17 +528,26 @@ pub fn work_items_panel(items: &[ItemView], active: usize) -> impl IntoElement {
         panel = panel.child(crate::kit::work_item_row(
             glyph.into(),
             color,
-            format!(
-                "Work item {}",
-                view.item.as_ref().map(|i| i.issue).unwrap_or(0)
-            )
-            .into(),
+            row.title.clone(),
             issue.into(),
             label.into(),
             index == active,
         ));
     }
-    panel
+    panel.child(
+        div()
+            .mt_auto()
+            .py(px(12.0))
+            .px(px(18.0))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(CAPTION_SIZE))
+            .text_color(rgb(TEXT_MUTED))
+            .child(format!(
+                "{} items · queue → building → verifying → review → merged → released · ⌘P command palette",
+                rows.len()
+            )),
+    )
 }
 
 /// Inspector zone (340px): the selected item's lifecycle and real details.
@@ -524,24 +564,43 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
         .as_ref()
         .map(|item| format!("{}/{}", item.owner, item.repo))
         .unwrap_or_else(|| "—".into());
-    let rank = stage_rank(view.state);
-    let stages = [
-        "Queued",
-        "Building",
-        "Verifying",
-        "Review pending",
-        "Merged",
-        "Released",
-    ];
-    let mut lifecycle = div().flex().flex_col();
-    for (index, stage) in stages.iter().enumerate() {
-        let (stage_glyph, stage_color) = if index < rank {
-            ("✓", SUCCESS)
-        } else if index == rank {
-            ("●", crate::theme::GOLD400)
-        } else {
-            ("○", TEXT_MUTED)
-        };
+    let mut lifecycle = div().flex().flex_col().text_color(rgb(TEXT));
+    if let Some(rank) = stage_rank(view.state) {
+        let stages = [
+            "Queued",
+            "Assigned",
+            "Building",
+            "Verifying",
+            "Review pending",
+            "Merged",
+            "Released",
+        ];
+        for (index, stage) in stages.iter().enumerate() {
+            let (stage_glyph, stage_color) = if index < rank {
+                ("✓", SUCCESS)
+            } else if index == rank {
+                ("●", crate::theme::GOLD400)
+            } else {
+                ("○", TEXT_MUTED)
+            };
+            lifecycle = lifecycle.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(10.0))
+                    .py(px(5.0))
+                    .text_size(px(LABEL_SIZE))
+                    .child(
+                        div()
+                            .w(px(14.0))
+                            .text_center()
+                            .text_color(rgb(stage_color))
+                            .child(stage_glyph),
+                    )
+                    .child(div().flex_1().child(*stage)),
+            );
+        }
+    } else {
         lifecycle = lifecycle.child(
             div()
                 .flex()
@@ -553,10 +612,10 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
                     div()
                         .w(px(14.0))
                         .text_center()
-                        .text_color(rgb(stage_color))
-                        .child(stage_glyph),
+                        .text_color(rgb(color))
+                        .child(glyph),
                 )
-                .child(div().flex_1().child(*stage)),
+                .child(div().flex_1().child(label.clone())),
         );
     }
 
@@ -591,12 +650,14 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
             div()
                 .mt(px(12.0))
                 .text_size(px(BODY_SIZE))
-                .font_weight(gpui::FontWeight(600.0))
+                .font_weight(gpui::FontWeight(crate::theme::HEADING_WEIGHT as f32))
                 .line_height(px(20.0))
-                .child(format!(
-                    "Work item {}",
-                    view.item.as_ref().map(|item| item.issue).unwrap_or(0)
-                )),
+                .child(
+                    view.item
+                        .as_ref()
+                        .map(|item| format!("Work item {}", item.issue))
+                        .unwrap_or_else(|| "No work item".into()),
+                ),
         )
         .child(
             div()
@@ -606,10 +667,12 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
                 .font_family(FONT_MONO)
                 .text_size(px(CAPTION_SIZE))
                 .text_color(rgb(TEXT_MUTED))
-                .child(format!(
-                    "{repo}#{} · ",
-                    view.item.as_ref().map(|item| item.issue).unwrap_or(0)
-                ))
+                .child(
+                    view.item
+                        .as_ref()
+                        .map(|item| format!("{repo}#{} · ", item.issue))
+                        .unwrap_or_else(|| format!("{repo} · ")),
+                )
                 .child(
                     div()
                         .text_color(rgb(color))
@@ -638,8 +701,13 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
         .children(
             [
                 ("Issue", issue),
-                ("Repository", repo),
+                ("Agent", "—".to_string()),
                 ("State", label.to_string()),
+                ("Branch", "—".to_string()),
+                ("Worktree", "—".to_string()),
+                ("Diff", "—".to_string()),
+                ("Stream", "—".to_string()),
+                ("Tokens", "—".to_string()),
                 (
                     "Last activity",
                     view.last_ts.clone().unwrap_or_else(|| "—".into()),
@@ -685,15 +753,39 @@ impl Render for ThreeZonePreview {
             state: Some(state),
             ..Default::default()
         };
-        let items = vec![
-            make(131, ItemState::Building),
-            make(140, ItemState::Verifying),
-            make(122, ItemState::Queued),
-            make(118, ItemState::Merged),
-            make(115, ItemState::Parked),
-            make(109, ItemState::Failed),
-            make(104, ItemState::Released),
-            make(98, ItemState::Merged),
+        let rows = vec![
+            WorkItemRow {
+                view: make(122, ItemState::Queued),
+                title: "Fix release gate token validator".into(),
+            },
+            WorkItemRow {
+                view: make(131, ItemState::Building),
+                title: "GPUI shell spike: window + tabs".into(),
+            },
+            WorkItemRow {
+                view: make(140, ItemState::Verifying),
+                title: "Design token codegen from tokens.json".into(),
+            },
+            WorkItemRow {
+                view: make(141, ItemState::ReviewPending),
+                title: "Component kit + gallery view".into(),
+            },
+            WorkItemRow {
+                view: make(118, ItemState::Merged),
+                title: "egui inspector parity checklist".into(),
+            },
+            WorkItemRow {
+                view: make(115, ItemState::Parked),
+                title: "SSH remote device-host transport".into(),
+            },
+            WorkItemRow {
+                view: make(132, ItemState::Failed),
+                title: "CI gate failure on pricing work".into(),
+            },
+            WorkItemRow {
+                view: make(109, ItemState::Released),
+                title: "Release v2026.12.21".into(),
+            },
         ];
         let agents = vec![
             FleetAgent {
@@ -750,12 +842,11 @@ impl Render for ThreeZonePreview {
                     .flex_1()
                     .min_h(px(0.0))
                     .child(fleet_sidebar(&agents, 0, 1, 1, 1))
-                    .child(work_items_panel(&items, 0))
-                    .child(inspector(&items[0].clone())),
+                    .child(work_items_panel(&rows, 1))
+                    .child(inspector(&rows[1].view)),
             )
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::parse_numstat;

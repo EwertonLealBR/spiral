@@ -11,10 +11,9 @@ use gpui::{
     Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use spiral_core::span::ItemRef;
-use spiral_core::state::{ItemState, ItemView};
 use spiral_gpui::shell::{
     fleet_sidebar, inspector, title_bar, work_items_panel, working_tree_diff, TitleBarStatus,
+    WorkItemRow,
 };
 
 use spiral_gpui::theme::{
@@ -23,37 +22,36 @@ use spiral_gpui::theme::{
 
 struct Shell {
     status: Option<TitleBarStatus>,
-    items: Vec<ItemView>,
+    items: Vec<WorkItemRow>,
     fleet_focus: FocusHandle,
     work_focus: FocusHandle,
     inspector_focus: FocusHandle,
+    root_focus: FocusHandle,
+    focused_once: bool,
 }
 
 impl Shell {
     fn new(status: Option<TitleBarStatus>, cx: &mut Context<Self>) -> Self {
-        // Fixture from core types: an `ItemView` (the shape
-        // `spiral_core::state::fold` produces) parsed through core's own
-        // `ItemRef`, and the fleet count from `spiral_core::app::fleet`. Real
-        // items arrive with SPR-2591 ingest; this spike only proves the types
-        // cross the crate boundary without the UI owning state logic.
-        let item = ItemView {
-            item: ItemRef::parse("masoudghanbarii/spiral#131").ok(),
-            state: Some(ItemState::Building),
-            last_ts: Some("2026-12-21T21:03:00Z".into()),
-            ..Default::default()
-        };
+        // No item arrives until the trace ingest lands (SPR-2595); the
+        // layout renders its empty Fleet and Work items zones honestly.
         Self {
             status,
-            items: vec![item],
+            items: Vec::new(),
             fleet_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             work_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             inspector_focus: cx.focus_handle().tab_stop(true).tab_index(2),
+            root_focus: cx.focus_handle(),
+            focused_once: false,
         }
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focused_once {
+            window.focus(&self.root_focus, cx);
+            self.focused_once = true;
+        }
         let fleet_focused = self.fleet_focus.is_focused(window);
         let work_focused = self.work_focus.is_focused(window);
         let inspector_focused = self.inspector_focus.is_focused(window);
@@ -63,6 +61,7 @@ impl Render for Shell {
             .size_full()
             .bg(rgb(GROUND))
             .text_color(rgb(TEXT))
+            .track_focus(&self.root_focus)
             .child(title_bar(self.status.clone()))
             .child(
                 div()
@@ -100,7 +99,7 @@ impl Render for Shell {
                             .child(work_items_panel(&self.items, 0))
                             .when(work_focused, |zone| zone.child(focus_ring())),
                     )
-                    .when_some(self.items.first(), |body, item| {
+                    .when_some(self.items.first(), |body, row| {
                         body.child(
                             div()
                                 .relative()
@@ -112,7 +111,7 @@ impl Render for Shell {
                                         window.focus(&this.inspector_focus, cx)
                                     }),
                                 )
-                                .child(inspector(item))
+                                .child(inspector(&row.view))
                                 .when(inspector_focused, |zone| zone.child(focus_ring())),
                         )
                     }),
