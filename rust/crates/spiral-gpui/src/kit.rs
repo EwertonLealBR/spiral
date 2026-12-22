@@ -1,16 +1,19 @@
 //! Component kit v1 (SPR-2589). Screens compose these; they never style raw.
 //!
-//! Every color, radius, space and type size comes from the generated theme.
-//! One gold element per view is a screen-level rule: `Button::primary` and
-//! `Toggle` on are the gold surfaces, so a view uses at most one of them.
+//! Colors, radii, spacing and type sizes use the generated theme. A few
+//! component geometry values are fixed constants documented in the PR
+//! (row 32, live edge 3, switch 40/23/19, switch padding 2).
+//! One gold element per view: `Button::primary`, `Toggle` on, or a live
+//! row's left edge — never more than one per view. A live row's glyph is
+//! neutral so the edge is its only gold.
 
 use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
     BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, GOLD400, HEADING_SIZE, LABEL_SIZE,
-    ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2,
-    TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
+    ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1,
+    SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -18,7 +21,7 @@ pub fn panel(title: Option<SharedString>, body: impl IntoElement) -> impl IntoEl
     let mut panel = div()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(SPACE_S2))
         .p(px(SPACE_S4))
         .rounded(px(RADIUS_LG))
         .border_1()
@@ -46,7 +49,7 @@ pub fn tab_card(
     let mut card = div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(px(SPACE_S1))
         .p(px(SPACE_S3))
         .rounded(px(RADIUS_MD))
         .bg(rgb(if active { SURFACE2 } else { SURFACE1 }))
@@ -91,7 +94,7 @@ pub fn work_item_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap_3()
+        .gap(px(SPACE_S3))
         .h(px(32.0))
         .px(px(SPACE_S3))
         .rounded(px(RADIUS_MD))
@@ -102,8 +105,8 @@ pub fn work_item_row(
             div()
                 .w(px(16.0))
                 .text_size(px(BODY_SIZE))
-                .text_color(rgb(glyph_color))
-                .child(glyph),
+                .text_color(rgb(if live { TEXT_SOFT } else { glyph_color }))
+                .child(glyph.clone()),
         )
         .child(
             div()
@@ -119,19 +122,21 @@ pub fn work_item_row(
                         .child(meta),
                 ),
         )
-        .child(state_badge(state, TEXT_SOFT))
+        .child(state_badge(glyph, state, TEXT_SOFT))
 }
 
 /// Status is always glyph + label; the caller passes both together.
-pub fn state_badge(label: SharedString, color: u32) -> impl IntoElement {
+pub fn state_badge(glyph: SharedString, label: SharedString, color: u32) -> impl IntoElement {
     div()
         .px(px(SPACE_S2))
-        .py(px(2.0))
+        .py(px(SPACE_S1))
         .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(rgb(BORDER))
         .text_size(px(CAPTION_SIZE))
         .text_color(rgb(color))
+        .child(glyph)
+        .child(" ")
         .child(label)
 }
 
@@ -147,7 +152,7 @@ pub enum ButtonKind {
 pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
     let mut button = div()
         .px(px(SPACE_S3))
-        .py(px(6.0))
+        .py(px(SPACE_S2))
         .rounded(px(RADIUS_MD))
         .text_size(px(LABEL_SIZE));
     match kind {
@@ -202,7 +207,7 @@ pub fn settings_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .gap_4()
+        .gap(px(SPACE_S4))
         .py(px(SPACE_S3))
         .border_b_1()
         .border_color(rgb(BORDER))
@@ -225,15 +230,17 @@ pub fn settings_row(
 }
 
 /// An inline composer chip: path, branch, diff or state.
-pub fn composer_chip(text: SharedString, warning: bool) -> impl IntoElement {
+pub fn composer_chip(glyph: SharedString, text: SharedString, warning: bool) -> impl IntoElement {
     div()
         .px(px(SPACE_S2))
-        .py(px(2.0))
+        .py(px(SPACE_S1))
         .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(rgb(BORDER))
         .font_family(crate::theme::FONT_MONO)
         .text_size(px(CAPTION_SIZE))
         .text_color(rgb(if warning { WARNING } else { TEXT_SOFT }))
+        .child(glyph)
+        .child(" ")
         .child(text)
 }
