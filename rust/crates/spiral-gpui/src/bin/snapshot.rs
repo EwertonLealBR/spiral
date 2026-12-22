@@ -9,9 +9,12 @@ use gpui_platform::current_headless_renderer;
 use spiral_gpui::gallery::Gallery;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let out = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "docs/design/kite/snapshots/gallery.png".into());
+    let out = std::env::args().nth(1).unwrap_or_else(|| {
+        std::env::temp_dir()
+            .join("spiral-gallery.actual.png")
+            .to_string_lossy()
+            .into_owned()
+    });
     if let Some(dir) = std::path::Path::new(&out).parent() {
         std::fs::create_dir_all(dir)?;
     }

@@ -61,6 +61,12 @@ Tokens are in [`tokens/tokens.md`](tokens/tokens.md); machine-readable mapping i
 | Settings | Settings — Privacy | [`frames/settings-privacy.html`](frames/settings-privacy.html) | Tier 2 |
 | Settings | Settings — About | [`frames/settings-about.html`](frames/settings-about.html) | Tier 2 |
 
+## Snapshots
+
+`snapshots/gallery.png` is the approved headless baseline for the component gallery
+(SPR-2590), not a Kite export. Regenerate it with
+`cargo run --bin snapshot` in `rust/crates/spiral-gpui`; approve changes with the owner.
+
 ## Re-exporting
 
 Export is generated from the Kite MCP `layer_source` output; large frames arrive split across

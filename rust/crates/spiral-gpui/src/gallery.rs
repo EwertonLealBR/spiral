@@ -9,7 +9,7 @@ use crate::kit::{
     work_item_row, ButtonKind,
 };
 use crate::theme::{
-    BORDER, CAPTION_SIZE, GOLD400, GROUND, HEADING_SIZE, SPACE_S3, SPACE_S4, SUCCESS, TEXT,
+    BORDER, CAPTION_SIZE, GOLD400, GROUND, HEADING_SIZE, INFO, SPACE_S3, SPACE_S4, SUCCESS, TEXT,
     TEXT_MUTED, TEXT_SOFT, WARNING,
 };
 
@@ -54,7 +54,7 @@ impl Render for Gallery {
                             .items_center()
                             .gap(px(SPACE_S3))
                             .child(state_badge("●".into(), "building".into(), GOLD400))
-                            .child(state_badge("●".into(), "verifying".into(), 0x7DD3FC))
+                            .child(state_badge("●".into(), "verifying".into(), INFO))
                             .child(state_badge("✓".into(), "merged".into(), SUCCESS))
                             .child(state_badge("⚡".into(), "failed".into(), WARNING))
                             .child(label_badge("queued".into(), TEXT_MUTED)),
