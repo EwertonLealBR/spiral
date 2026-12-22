@@ -58,6 +58,7 @@ use crate::signatures::{top_signatures, SignatureCount};
 use crate::span::{ts_key, ItemRef, Span, Stage};
 use crate::stage_history::parse_stage;
 use crate::state::{fold, ItemState, ItemView};
+use crate::supersession::Request;
 use crate::trigger_engine::{EventKind, HandoffPointer, TriggerAction, TriggerRule};
 use crate::verify::CriterionResult;
 use serde::{Deserialize, Serialize};
@@ -442,6 +443,27 @@ pub fn visible<'a>(items: &'a [ItemView], filter: &Filter) -> Vec<&'a ItemView> 
     // first" with an unknown timestamp last; `sort_by_key` is stable.
     rows.sort_by_key(|view| std::cmp::Reverse(ts_key(view.last_ts.as_deref().unwrap_or(""))));
     rows
+}
+
+/// The alias `aliases` holds for one item (issue #1673), if the operator
+/// gave it one: `None` when the item carries no identity or the table
+/// holds no name for it — the item reference is then the name. Pure.
+pub fn alias_for<'a>(
+    aliases: &'a BTreeMap<String, String>,
+    item: Option<&'a ItemRef>,
+) -> Option<&'a str> {
+    let key = item?.to_string();
+    aliases.get(&key).map(String::as_str)
+}
+
+/// What the UI paints where an item is named (issue #1673): the
+/// operator's alias when the table holds one, the item reference itself
+/// otherwise. The raw reference always travels alongside — the alias
+/// never replaces it in payloads or trace data. Pure.
+pub fn display_label(aliases: &BTreeMap<String, String>, item: Option<&ItemRef>) -> String {
+    alias_for(aliases, item)
+        .map(str::to_string)
+        .unwrap_or_else(|| item.map(ItemRef::to_string).unwrap_or_default())
 }
 
 /// The last activity as a short relative age (ADR-0001 A2): how far
@@ -1463,6 +1485,24 @@ pub struct PaletteState {
     /// the rows; `Msg::SubmitText` posts the draft as is or, empty,
     /// presses nothing.
     pub pending_text: Option<String>,
+    /// Which text command is staged (issue #1673): `Comment` posts the
+    /// draft as a comment on the selected item; `SetAlias` posts it as
+    /// the selected item's new name. The palette's one field edits
+    /// either draft; `Msg::SubmitText` reads this to tell them apart.
+    pub pending_kind: PendingKind,
+}
+
+/// The command whose draft the palette's field is editing (issue
+/// #1673): a comment, or a rename of the selected item.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingKind {
+    /// No draft is staged.
+    #[default]
+    None,
+    /// The steer draft: a comment on the selected item.
+    Comment,
+    /// The alias draft (issue #1673): the selected item's new name.
+    SetAlias,
 }
 
 /// One command of the palette (ADR-0001 A5, issue #31): what it is called,
@@ -1497,6 +1537,12 @@ pub fn commands() -> Vec<Command> {
         Command {
             id: "steer",
             title: "Steer: comment on the selected issue",
+            needs_item: true,
+            needs_text: true,
+        },
+        Command {
+            id: "alias",
+            title: "Alias: rename the selected issue",
             needs_item: true,
             needs_text: true,
         },
@@ -1575,6 +1621,16 @@ pub fn commands() -> Vec<Command> {
         Command {
             id: "show_memory",
             title: "Show: agent memory",
+            needs_item: false,
+            needs_text: false,
+        },
+        // The desktop-control channel (issue #1695): the palette's
+        // query is the folder path — typed, not guessed — and the
+        // verdict rides the API edge as a toast. One entry, no
+        // integrations screen: the channel is the point.
+        Command {
+            id: "open_folder",
+            title: "Open folder in Finder",
             needs_item: false,
             needs_text: false,
         },
@@ -1659,6 +1715,20 @@ pub struct Toast {
 /// How long a [`Toast`] stays up (ADR-0001 A5, issue #31): five seconds,
 /// then the next `Msg::Tick` clears it.
 pub const TOAST_SECONDS: u64 = 5;
+
+/// The desktop-control channel's host name (issue #1695): the machine's
+/// own hostname, or `desktop` when it cannot be read. The fold stays
+/// pure (ADR-0001 D2), so the name arrives from the shell, which reads
+/// `/etc/hostname` once and passes it in with [`Msg::DesktopResult`];
+/// `None` is the fallback. The worker's registration and result POSTs
+/// use the same name.
+pub fn desktop_host_name(hostname: Option<&str>) -> String {
+    hostname
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("desktop")
+        .to_string()
+}
 
 /// How long the manual-run button's press pulse stands (issue #141):
 /// four seconds, then the next `Msg::Tick` ages it out — long enough to
@@ -2063,6 +2133,11 @@ pub enum Screen {
     /// iterative pipeline definitions, the live loop folds the trace
     /// holds, and the JSON form the operator stores a definition with.
     Pipelines,
+    /// The automations panel (issue #1650): the factory's declared
+    /// automations — verifier runs, release-policy checks, retry and
+    /// park rules — with their live state and the YAML form the
+    /// operator creates or edits one with.
+    Automations,
 }
 
 /// The merge-gate screen's rule row (issue #235): core's copy of the
@@ -2173,6 +2248,21 @@ pub struct TriggerDraft {
     pub action: String,
 }
 
+/// The automations editor's draft (issue #1650): the YAML document the
+/// operator creates or edits an automation with, plus the name of the
+/// automation being edited (`None` = creating). The fold validates the
+/// body through the store's own parse and
+/// [`crate::automation::validate`] — the one path — and carries a valid
+/// body out as [`Effect::StoreAutomation`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AutomationDraft {
+    /// The automation the editor opened for (its name); `None` is the
+    /// create form.
+    pub editing: Option<String>,
+    /// The YAML document typed so far.
+    pub body: String,
+}
+
 /// The pipelines screen's data (issue #206): what a
 /// `Msg::PipelinesLoaded` delivered — whether the store home holds the
 /// `pipelines/` artifact, every stored definition in store order and
@@ -2189,6 +2279,31 @@ pub struct PipelinesView {
     /// stopped loops with their final iteration — newest span per
     /// (pipeline, item, run, loop) decides ([`live_loops`]).
     pub loops: Vec<LiveLoop>,
+}
+
+/// The automations panel's data (issue #1650): what a
+/// [`Msg::AutomationsLoaded`] delivered — whether the store home holds
+/// the `automation/` store, every declared automation with its live
+/// state, and the read error the panel must surface when the read
+/// failed. Core's own shape, built from [`crate::automation`]'s own
+/// types; the paint never sees the store's file types.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AutomationsView {
+    /// Whether the store home holds the `automation/` store. A store
+    /// without it shows the setup hint (run `spiral automation apply`).
+    pub present: bool,
+    /// The declared automations, in store order, each with its live
+    /// state (enabled, settings, bindings, owner, model source).
+    pub automations: Vec<crate::automation::LiveAutomation>,
+    /// The store's revision — the optimistic-concurrency counter a
+    /// create/edit plan is cut against.
+    pub revision: u64,
+    /// The last read's error, when the read failed. The panel shows
+    /// this verbatim with a Retry affordance; a failed read never
+    /// blanks the last good view (the same posture every other screen's
+    /// read holds), but it is *not* masked by another panel's success —
+    /// this field is the automations read's own (pitfall 3).
+    pub error: Option<String>,
 }
 
 /// The agent sheet's lifecycle (issue #1709): a two-phase open. Opening
@@ -2235,6 +2350,10 @@ pub struct LoadState {
     pub factory: crate::supersession::RequestSupersession,
     /// The trigger rules ([`Effect::LoadTriggers`]).
     pub triggers: crate::supersession::RequestSupersession,
+    /// The automations ([`Effect::LoadAutomations`], issue #1650).
+    pub automations: crate::supersession::RequestSupersession,
+    /// The display aliases ([`Effect::LoadAliases`], issue #1673).
+    pub aliases: crate::supersession::RequestSupersession,
     /// The run log's tail ([`Effect::TailRunLog`]).
     pub tail: crate::supersession::RequestSupersession,
 }
@@ -2251,6 +2370,12 @@ pub struct AppState {
     /// sidebar, [`Filter::group`] from the toggles, [`Filter::query`]
     /// from the search field.
     pub filter: Filter,
+    /// The operator's display aliases (issue #1673), keyed by item
+    /// reference (`owner/repo#issue`), each the name they gave that item.
+    /// Read from the serve process's JSON API through the worker; the UI
+    /// paints [`display_label`] of it, falling back to the item
+    /// reference itself.
+    pub aliases: BTreeMap<String, String>,
     /// The sidebar's scope (issue #1853): the repo, lifecycle-state and
     /// pinned-first choices the sidebar holds, held apart from
     /// [`Filter`]. The scope is *unset* while no key is set — the empty
@@ -2345,6 +2470,10 @@ pub struct AppState {
     /// The trigger rules view (issue #131), once `Msg::TriggersLoaded`
     /// delivered it; `None` until the first load — the screen says so.
     pub triggers: Option<TriggersView>,
+    /// The automations panel's view (issue #1650), once
+    /// `Msg::AutomationsLoaded` delivered it; `None` until the first
+    /// load — the panel says so.
+    pub automations: Option<AutomationsView>,
     /// The pipeline definitions view (issue #206), once
     /// `Msg::PipelinesLoaded` delivered it; `None` until the first
     /// load — the screen says so.
@@ -2355,6 +2484,10 @@ pub struct AppState {
     /// [`crate::pipeline::pipeline_errors`], the one path — and carried
     /// out as [`Effect::StorePipeline`].
     pub pipeline_body: String,
+    /// The automations panel's editor draft (issue #1650): the YAML
+    /// document under edit and the automation it edits. `None` is the
+    /// closed editor; the panel shows the list alone.
+    pub automation_draft: Option<AutomationDraft>,
     /// The merge-gate view (issue #235), once `Msg::MergeGateLoaded`
     /// delivered it; `None` until the first load — the screen says so.
     pub merge_gate: Option<MergeGateView>,
@@ -2394,6 +2527,14 @@ pub struct AppState {
     /// has keyboard focus. Polling pauses while unfocused and resumes on
     /// focus; the fold gates the load effects on this signal.
     pub focused: bool,
+    /// The most-recently-used tab history (issue #1707): the order in
+    /// which the operator last visited the screens, so ⌘⇧T / ⌃⇧Tab
+    /// walk the *recent* tabs instead of the fixed screen order. Every
+    /// [`Msg::ShowScreen`] records its screen here (a repeat visit
+    /// moves it to the front, never duplicates it); a tab that is no
+    /// longer live is dropped on the walk. Reset when a deep link or
+    /// fresh load opens a screen outside the tab-switch path.
+    pub mru: crate::keybindings::MruHistory<Screen>,
 }
 
 /// One message from the world to the app (ADR-0001 A1, A2). The window
@@ -2481,6 +2622,14 @@ pub enum Msg {
     /// selection to the previous visible item, stopping at the list's
     /// first.
     SelectPrevious,
+    /// The operator asked for the next tab in most-recently-used order
+    /// (issue #1707): switch the central panel to the next screen the
+    /// operator visited — ⌘⇧T / ⌃⇧Tab. A stale entry (a screen that is
+    /// no longer live) is skipped.
+    SelectNextTab,
+    /// The operator asked for the previous tab in most-recently-used
+    /// order (issue #1707): switch back through the visited screens.
+    SelectPrevTab,
     /// `Effect::LoadDetail` finished ([A3], issue #28): the selected
     /// item's `ItemDetail` — its fold, timeline, scorecards and latest
     /// verdict's criteria — tagged with its request's token (issue
@@ -2604,6 +2753,41 @@ pub enum Msg {
     /// document stays on the form as a toast, a valid one goes out as
     /// [`Effect::StorePipeline`] and the form empties.
     SubmitPipelineBody,
+    /// The operator opened the automations editor for an automation
+    /// (issue #1650): the editor paints the automation's current YAML
+    /// as its starting body, the automation's name carried for the
+    /// store's edit.
+    EditAutomation(String),
+    /// The operator opened the automations editor as a create (issue
+    /// #1650): the editor paints an empty document with no name.
+    NewAutomation,
+    /// The operator typed into the automations editor (issue #1650):
+    /// the whole YAML document, replaced.
+    SetAutomationBody(String),
+    /// The operator submitted the automations editor (issue #1650): the
+    /// fold validates the body through the store's own parse and
+    /// [`crate::automation::validate`] — an invalid body stays on the
+    /// form with the parse's words, a valid one goes out as
+    /// [`Effect::StoreAutomation`].
+    SubmitAutomation,
+    /// The operator cancelled the automations editor (issue #1650): the
+    /// draft closes and the list shows alone. The Escape keybinding
+    /// reaches this message only when the editor is the active view —
+    /// the gate lives in [`crate::keybindings`] (pitfall 3's sibling:
+    /// a closed editor keeps this message inert).
+    CancelAutomationEdit,
+    /// `Effect::LoadAutomations` finished (issue #1650): the automations
+    /// view — the declared automations with their live state — or the
+    /// read error the panel shows with its retry affordance.
+    AutomationsLoaded(crate::supersession::Request<Result<AutomationsView, String>>),
+    /// The operator pressed the automations panel's Retry (issue #1650,
+    /// pitfall 3): the fold re-issues `Effect::LoadAutomations` with a
+    /// fresh token, so a retry after a failed read is a plain re-read —
+    /// never a patch of the error state alone.
+    RetryAutomations,
+    /// `Effect::StoreAutomation` finished (issue #1650): the plan's
+    /// words both ways, then a fresh `Effect::LoadAutomations`.
+    AutomationsWritten(Result<String, String>),
     /// The operator clicked a definition row's delete: the definition
     /// goes out as [`Effect::DeletePipeline`], then
     /// `Msg::PipelinesWritten` toasts and re-reads.
@@ -2625,6 +2809,16 @@ pub enum Msg {
         item: ItemRef,
         result: Result<String, String>,
     },
+    /// [`Effect::LoadAliases`] finished (issue #1673): the alias
+    /// table as the JSON API read it, wrapped with the request's
+    /// supersession token (issue #353). A failure keeps the cached
+    /// aliases — the UI falls back to raw identities either way.
+    AliasesLoaded(Request<Result<BTreeMap<String, String>, String>>),
+    /// [`Effect::SetAlias`] finished (issue #1673): the JSON API's
+    /// answer to the rename — a success also re-reads the alias table
+    /// so the fleet shows the new name at once; a failure raises the
+    /// toast's words.
+    AliasFinished(Result<String, String>),
     // -- First-run onboarding (design system D6, issue #50) ---------------
     // -- First-run onboarding (design system D6, issue #50) ---------------
     /// The operator pressed Continue: one screen forward, never two —
@@ -2679,6 +2873,43 @@ pub enum Msg {
     /// the item's current state before dropping it — a run that came back
     /// in flight while its teardown waited keeps its view and tooling.
     ArtifactUnloaded(ItemRef, u64),
+    // -- The desktop-control channel (issue #1695) ------------------------
+    /// The operator ran `open_folder` in the palette (issue #1695):
+    /// the query was a folder path. The fold turns it into
+    /// [`Effect::RequestDesktopOpen`] — the endpoint validates the
+    /// path and queues the command for a live desktop host.
+    OpenFolderRequested(String),
+    /// `Effect::RequestDesktopOpen` finished (issue #1695): the API's
+    /// verdict as the toast's words — delivered, no host, or the
+    /// refusal. A refusal keeps the path in the palette draft for a
+    /// correction.
+    DesktopOpenFinished(Result<String, String>),
+    /// A desktop-control command arrived from the serve process
+    /// (issue #1695): the worker polled `GET /api/desktop/commands`
+    /// and got one to carry out in the foreground — here, as
+    /// [`Effect::OpenFolder`] for the window thread. The registry
+    /// has already claimed it; the shell reports the verdict back
+    /// with `Msg::DesktopResult`.
+    DesktopCommand {
+        /// The desktop command's id.
+        command_id: String,
+        /// The folder to reveal.
+        path: String,
+    },
+    /// The window thread reported a desktop command's outcome
+    /// (issue #1695): the worker posts it to `POST /api/desktop/result`
+    /// — the trace's record either way. The toast rides on the same
+    /// answer. `host` is the machine's own name, read once on the shell
+    /// (the fold stays pure, ADR-0001 D2); `None` falls back to
+    /// `desktop`.
+    DesktopResult {
+        /// The command's id.
+        command_id: String,
+        /// The outcome: `Ok` is delivered, `Err` the refusal words.
+        result: Result<String, String>,
+        /// The host machine's name, `None` falling back to `desktop`.
+        host: Option<String>,
+    },
     /// Time passed: `now` is unix seconds. Tick carries the only time the
     /// app ever sees (ADR-0001 D2).
     Tick(u64),
@@ -2753,6 +2984,20 @@ pub enum Effect {
     /// Delete one pipeline definition by name (issue #206), answered
     /// with `Msg::PipelinesWritten`.
     DeletePipeline(String),
+    /// Read the automations panel's view (issue #1650): the
+    /// `automation/` store's declared automations with their live
+    /// state, answered with `Msg::AutomationsLoaded`. The `u64` is the
+    /// request's supersession token — the panel is one of the screens
+    /// that can be left and re-entered (pitfall 1's home), and a stale
+    /// reply must not overwrite a newer one.
+    LoadAutomations(u64),
+    /// Store one automation through the worker (issue #1650): the YAML
+    /// document the editor submitted, with the name it edits
+    /// (`None` = create). The worker parses, validates and plans it
+    /// through the store's own path and writes the declaration —
+    /// automations are configuration, not spans, like the pipeline
+    /// definitions above. Answered with `Msg::AutomationsWritten`.
+    StoreAutomation(Option<String>, String),
     /// Force-start one work item through the serve process's JSON API
     /// (issue #141): the app performs the manual run the way it
     /// performs every other human action — through a subprocess edge,
@@ -2762,6 +3007,21 @@ pub enum Effect {
     /// into the elevated queue entry. Answered with
     /// `Msg::ForceStartFinished`.
     ForceStart { item: ItemRef },
+    /// Read the alias table (issue #1673): the worker reads it
+    /// straight from the store's `aliases/` table — a read, not a
+    /// write, so the subprocess edge does not apply, exactly like
+    /// [`Effect::LoadItems`] and [`Effect::LoadHealth`] — answered
+    /// with `Msg::AliasesLoaded`. The `u64` is the request's
+    /// supersession token (issue #353).
+    LoadAliases(u64),
+    /// Rename one work item through the serve process's JSON API
+    /// (issue #1673): the app writes the alias the same way it writes
+    /// every other human action — through a subprocess edge, here
+    /// `curl` against `spiral serve` — and never writes the trace store
+    /// or the alias table itself (ADR-0001 D15). The endpoint stamps
+    /// the `alias_set` span, the trace's record of the rename.
+    /// Answered with `Msg::AliasFinished`.
+    SetAlias { item: ItemRef, alias: String },
     /// Read the latest run's log from `offset`: `find_run_log` and
     /// `tail_lines` in spiral-store ([A4], issue #30), answered with
     /// `Msg::RunTailLoaded`. At most [`TAIL_MAX_BYTES`] per read. The
@@ -2843,6 +3103,36 @@ pub enum Effect {
     /// #297), answered with `Msg::UserStateLoaded`; the fold merges it
     /// remote-first and replays the offline queue.
     LoadUserState,
+    // -- The desktop-control channel (issue #1695) ------------------------
+    /// The operator ran `open_folder` in the palette (issue #1695): the
+    /// worker posts the path to `POST /api/desktop/open-folder` and
+    /// reports the verdict back with `Msg::DesktopOpenFinished` (the
+    /// verdict: delivered, or the refusal's words).
+    RequestDesktopOpen(String),
+    /// The window thread should open a folder in the OS file manager
+    /// (issue #1695): a claimed desktop command's path. The verdict
+    /// goes back with [`Msg::DesktopResult`].
+    OpenFolder {
+        /// The desktop command's id.
+        command_id: String,
+        /// The folder to reveal.
+        path: String,
+    },
+    /// The worker posts `register`, the registry marks the host live,
+    /// and every later poll (issue #1695) is its heartbeat. Silent:
+    /// a failed announce retries on the next launch, never a toast.
+    RegisterDesktopHost,
+    /// The worker posts `result`, the registry drops the command and
+    /// the trace's span is finished (issue #1695): the verdict already
+    /// rode the fold's `Msg::DesktopResult`.
+    ReportDesktopResult {
+        /// The command's id.
+        command_id: String,
+        /// The outcome's status word: `delivered` or `host_error`.
+        status: String,
+        /// The reporting host's name.
+        host: String,
+    },
     /// Upsert namespaced user-state entries (issue #297), answered with
     /// `Msg::UserStateSaved`: the write-through of changed settings,
     /// the offline queue's replay, or a conflict's last-write-wins
@@ -3588,6 +3878,16 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             moved_selection(state, &before);
             effects
         }
+        Msg::SelectNextTab => {
+            // The MRU tab walk (issue #1707): forward through the
+            // visited screens, skipping any that are no longer live.
+            switch_mru_tab(state, MruDirection::Next)
+        }
+        Msg::SelectPrevTab => {
+            // The MRU tab walk (issue #1707): back through the visited
+            // screens, skipping any that are no longer live.
+            switch_mru_tab(state, MruDirection::Prev)
+        }
         Msg::DetailLoaded(request) => {
             // The token check (issue #353): a detail answer that a newer
             // selection or re-read has superseded writes nothing — not
@@ -3779,12 +4079,21 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             // The staged comment posts as written — no marker, so the
             // daemon reads it as human input (ADR-0001 D3). An empty
             // comment is no comment: nothing to post, the editor stays.
+            // The kind decides where the draft posts (issue #1673):
+            // as a comment, or as the selected item's new name.
             if state.palette.pending_text.is_some() && !text.is_empty() {
                 let Some(item) = state.selected.clone() else {
                     return Vec::new();
                 };
+                // `close_palette` resets the whole palette state, so
+                // the kind is captured before it goes.
+                let kind = state.palette.pending_kind;
                 close_palette(state);
-                vec![Effect::Comment { item, body: text }]
+                match kind {
+                    PendingKind::Comment => vec![Effect::Comment { item, body: text }],
+                    PendingKind::SetAlias => vec![Effect::SetAlias { item, alias: text }],
+                    PendingKind::None => Vec::new(),
+                }
             } else {
                 Vec::new()
             }
@@ -4080,6 +4389,149 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 Vec::new()
             }
         },
+        // The automations panel (issue #1650). The editor is one
+        // draft held on the state: opening it for an automation seeds
+        // the body with the automation's current YAML, a create opens
+        // it empty. The submit validates exactly once, through the
+        // store's own parse and [`crate::automation::validate`] — the
+        // same path the CLI's apply walks — so a panel submit and a
+        // `spiral automation apply` accept the same documents.
+        Msg::EditAutomation(name) => {
+            // The editor seeds its body from the loaded view when the
+            // panel has one — the automation's own YAML — so the
+            // operator edits what is stored, not a guess of it.
+            let body = state
+                .automations
+                .as_ref()
+                .and_then(|view| view.automations.iter().find(|a| a.name == name))
+                .and_then(crate::automation::yaml_from_live)
+                .unwrap_or_default();
+            state.automation_draft = Some(AutomationDraft {
+                editing: Some(name),
+                body,
+            });
+            Vec::new()
+        }
+        Msg::NewAutomation => {
+            state.automation_draft = Some(AutomationDraft {
+                editing: None,
+                body: String::new(),
+            });
+            Vec::new()
+        }
+        Msg::SetAutomationBody(body) => {
+            if let Some(draft) = &mut state.automation_draft {
+                draft.body = body;
+            }
+            Vec::new()
+        }
+        Msg::SubmitAutomation => {
+            let Some(draft) = state.automation_draft.clone() else {
+                return Vec::new();
+            };
+            // The body validates exactly once, here, through the
+            // store's own path: the YAML parses into a document, the
+            // document's own validation reports its errors — the same
+            // path `spiral automation apply` walks. An invalid body
+            // stays on the form (the toast says why); a valid one goes
+            // out to the worker with the name it edits.
+            let doc = match crate::automation::read_document(&draft.body) {
+                Ok(doc) => doc,
+                Err(e) => {
+                    state.toast = Some(Toast {
+                        ok: false,
+                        text: format!("the automation is not valid YAML: {e}"),
+                        since: state.now,
+                    });
+                    return Vec::new();
+                }
+            };
+            if let Err(errors) = crate::automation::validate(&doc) {
+                state.toast = Some(Toast {
+                    ok: false,
+                    text: errors,
+                    since: state.now,
+                });
+                return Vec::new();
+            }
+            // The editor closes only on a valid submit — the worker
+            // owns the write from here.
+            state.automation_draft = None;
+            state.toast = Some(Toast {
+                ok: true,
+                text: match &draft.editing {
+                    Some(name) => format!("Storing automation {name}"),
+                    None => "Storing automation".to_string(),
+                },
+                since: state.now,
+            });
+            vec![Effect::StoreAutomation(draft.editing, draft.body)]
+        }
+        Msg::CancelAutomationEdit => {
+            // A closed editor is inert (the pitfall-3 sibling): the
+            // keybinding layer only routes Escape here while the
+            // editor is open, and this arm holds the same contract.
+            state.automation_draft = None;
+            Vec::new()
+        }
+        Msg::AutomationsLoaded(request) => match request.value {
+            Ok(view) => {
+                // The token check (issue #353): a stale answer writes
+                // nothing.
+                if !state.loads.automations.is_latest(request.token) {
+                    return Vec::new();
+                }
+                state.loads.automations.settle();
+                // A fresh view replaces everything the panel holds —
+                // including a previous read's error (pitfall 3: the
+                // error belongs to the read that failed, and a good
+                // answer clears it with the whole view).
+                state.automations = Some(view);
+                Vec::new()
+            }
+            Err(text) => {
+                // The read does not land: the panel shows the error
+                // with its retry affordance, and the last good view is
+                // kept so a transient failure does not blank the
+                // screen (pitfall 3: the error is this read's own and
+                // is never masked). Settling happens for the latest
+                // answer even when it carries an error.
+                if !state.loads.automations.is_latest(request.token) {
+                    return Vec::new();
+                }
+                state.loads.automations.settle();
+                if let Some(view) = &mut state.automations {
+                    view.error = Some(text);
+                }
+                Vec::new()
+            }
+        },
+        Msg::RetryAutomations => {
+            // The retry is a plain re-read: a fresh token supersedes
+            // any in-flight request, and a good answer clears the
+            // error field with the whole view.
+            let token = state.loads.automations.begin();
+            vec![Effect::LoadAutomations(token)]
+        }
+        Msg::AutomationsWritten(result) => match result {
+            Ok(text) => {
+                state.toast = Some(Toast {
+                    ok: true,
+                    text,
+                    since: state.now,
+                });
+                let token = state.loads.automations.begin();
+                vec![Effect::LoadAutomations(token)]
+            }
+            Err(text) => {
+                state.toast = Some(Toast {
+                    ok: false,
+                    text,
+                    since: state.now,
+                });
+                Vec::new()
+            }
+        },
         // The manual-run button (issue #141): the press folds through
         // the very `force_start::status` read the JSON API answers
         // with, over the very spans the detail holds — trigger rules
@@ -4127,6 +4579,98 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                 // pressable again — and the toast carries the API's
                 // words.
                 state.force_start_sent = None;
+                state.toast = Some(Toast {
+                    ok: false,
+                    text,
+                    since: state.now,
+                });
+                Vec::new()
+            }
+        },
+        // -- The desktop-control channel (issue #1695) ---------------------
+        Msg::OpenFolderRequested(path) => {
+            // The palette's typed path rides the JSON API edge: the
+            // worker posts it, the endpoint validates and queues. The
+            // verdict comes back as `Msg::DesktopOpenFinished`.
+            vec![Effect::RequestDesktopOpen(path)]
+        }
+        Msg::DesktopOpenFinished(result) => {
+            // One toast for the verdict: delivered names the folder,
+            // no-host says the request could not ride, a refusal
+            // carries the endpoint's words. The path stays typed in the
+            // palette draft either way — a refusal is a correction away.
+            let (ok, text) = match result {
+                Ok(text) => (true, text),
+                Err(text) => (false, text),
+            };
+            state.toast = Some(Toast {
+                ok,
+                text,
+                since: state.now,
+            });
+            Vec::new()
+        }
+        Msg::DesktopCommand { command_id, path } => {
+            // The worker claimed a command from the serve process: the
+            // folder opens on the window thread — the same foreground
+            // path a local user's double-click takes — and the shell
+            // reports the verdict back.
+            vec![Effect::OpenFolder { command_id, path }]
+        }
+        Msg::DesktopResult {
+            command_id,
+            result,
+            host,
+        } => {
+            // The window thread carried the command out: the verdict
+            // toasts here, and the worker's POST of the result (the
+            // trace's record) goes back over the JSON API edge —
+            // delivered on success, host_error on failure. The host
+            // name rides along: `None` falls back to `desktop`
+            // (issue #1695).
+            let (ok, text) = match result {
+                Ok(text) => (true, text),
+                Err(text) => (false, text),
+            };
+            state.toast = Some(Toast {
+                ok,
+                text,
+                since: state.now,
+            });
+            vec![Effect::ReportDesktopResult {
+                command_id,
+                status: if ok { "delivered" } else { "host_error" }.into(),
+                host: desktop_host_name(host.as_deref()),
+            }]
+        }
+        Msg::AliasesLoaded(request) => {
+            // The token check (issue #353): a stale alias answer
+            // writes nothing.
+            if !state.loads.aliases.is_latest(request.token) {
+                return Vec::new();
+            }
+            state.loads.aliases.settle();
+            // The alias table arrived (issue #1673): a failure keeps
+            // the cached table — the UI falls back to raw identities
+            // either way, and a broken read must not erase what the
+            // operator named.
+            if let Ok(aliases) = request.value {
+                state.aliases = aliases;
+            }
+            Vec::new()
+        }
+        Msg::AliasFinished(result) => match result {
+            Ok(text) => {
+                state.toast = Some(Toast {
+                    ok: true,
+                    text,
+                    since: state.now,
+                });
+                // The span landed in the store: re-read the alias table
+                // so the fleet shows the new name right away.
+                vec![Effect::LoadAliases(state.loads.aliases.begin())]
+            }
+            Err(text) => {
                 state.toast = Some(Toast {
                     ok: false,
                     text,
@@ -4229,17 +4773,27 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
             // `Msg::UserStateLoaded`, remote values winning and the
             // offline queue replaying on top. The ask rides the boot's
             // released effects the way `LoadShells` does.
+            // The desktop-control channel (issue #1695): every launch
+            // announces the host, live or not — the registry's entry
+            // rides the worker's poll cadence, and an announce that
+            // fails (serve not up) retries on the next launch. It
+            // precedes the Shell read: the announce is one POST, the
+            // shells read the scan the Project screen waits behind.
+            let mut effects = vec![Effect::RegisterDesktopHost];
             if first_launch && state.onboarding.is_none() {
                 state.onboarding = Some(OnboardingState {
                     scanning: false,
                     ..OnboardingState::default()
                 });
-                return vec![Effect::LoadShells, Effect::LoadUserState];
+                effects.push(Effect::LoadShells);
+                effects.push(Effect::LoadUserState);
+                return effects;
             }
             if !first_launch {
                 state.onboarding = None;
             }
-            vec![Effect::LoadUserState]
+            effects.push(Effect::LoadUserState);
+            effects
         }
         Msg::UserStateLoaded(entries) => {
             // The merge is remote-first (issue #297): the backend's
@@ -4339,6 +4893,7 @@ pub fn update(state: &mut AppState, msg: Msg) -> Vec<Effect> {
                     Effect::LoadItems(state.loads.items.begin()),
                     Effect::LoadHealth(state.loads.health.begin()),
                     Effect::LoadTriggers(state.loads.triggers.begin()),
+                    Effect::LoadAliases(state.loads.aliases.begin()),
                 ]);
                 // The factory screen refreshes with the rest ([A6],
                 // issue #39): its view folds the whole trace store, so
@@ -4448,6 +5003,15 @@ fn run_command(state: &mut AppState, command: Command) -> Vec<Effect> {
                 // The palette keeps its rows away and shows the comment
                 // editor instead; the empty draft says nothing yet.
                 state.palette.pending_text = Some(String::new());
+                state.palette.pending_kind = PendingKind::Comment;
+                Vec::new()
+            }
+            "alias" => {
+                // The palette keeps its rows away and shows the rename
+                // editor instead (issue #1673); the empty draft says
+                // nothing yet.
+                state.palette.pending_text = Some(String::new());
+                state.palette.pending_kind = PendingKind::SetAlias;
                 Vec::new()
             }
             "hold" => {
@@ -4504,13 +5068,15 @@ fn run_command(state: &mut AppState, command: Command) -> Vec<Effect> {
             // Fresh reads of everything the app shows: the fleet, the
             // health, the trigger rules (they feed the manual-run
             // row's visibility wherever the inspector paints, issue
-            // #141) and, when one is open, the selected item's detail.
+            // #141), the alias table (issue #1673) and, when one is
+            // open, the selected item's detail.
             // Each request takes its stream's next token (issue #353).
             "refresh" => {
                 let mut effects = vec![
                     Effect::LoadItems(state.loads.items.begin()),
                     Effect::LoadHealth(state.loads.health.begin()),
                     Effect::LoadTriggers(state.loads.triggers.begin()),
+                    Effect::LoadAliases(state.loads.aliases.begin()),
                 ];
                 if let Some(item) = &state.selected {
                     let token = state.loads.detail.begin();
@@ -4532,6 +5098,19 @@ fn run_command(state: &mut AppState, command: Command) -> Vec<Effect> {
             "show_work_items" => show_screen(state, Screen::WorkItems),
             "show_memory" => show_screen(state, Screen::Memory), // issue #342
             "show_integrations" => show_screen(state, Screen::Integrations),
+            // The desktop-control channel (issue #1695): the palette's
+            // query is the folder path. An empty query is a no-op —
+            // nothing to open — and the verdict (delivered, no host,
+            // or the endpoint's refusal) rides the toast; the typed
+            // path stays in the draft either way.
+            "open_folder" => {
+                let path = state.palette.query.trim().to_string();
+                if path.is_empty() {
+                    return Vec::new();
+                }
+                close_palette(state);
+                vec![Effect::RequestDesktopOpen(path)]
+            }
             _ => Vec::new(),
         }
     }
@@ -4552,8 +5131,13 @@ fn close_palette(state: &mut AppState) {
 /// told it; leaving needs nothing, the work items keep loading on their
 /// own cadence. Each request carries its stream's next token (issue
 /// #353), so an answer that a newer re-read has superseded is dropped.
+///
+/// Every switch records the screen in the MRU history (issue #1707) —
+/// a repeat visit moves it to the front, never duplicates it — so
+/// ⌘⇧T / ⌃⇧Tab can walk the tabs the operator actually visited.
 fn show_screen(state: &mut AppState, screen: Screen) -> Vec<Effect> {
     state.screen = screen;
+    state.mru.visit(screen);
     if screen == Screen::Factory {
         let token = state.loads.factory.begin();
         vec![Effect::LoadFactory(token)]
@@ -4568,8 +5152,56 @@ fn show_screen(state: &mut AppState, screen: Screen) -> Vec<Effect> {
         vec![Effect::LoadIntegrations]
     } else if screen == Screen::Pipelines {
         vec![Effect::LoadPipelines]
+    } else if screen == Screen::Automations {
+        let token = state.loads.automations.begin();
+        vec![Effect::LoadAutomations(token)]
     } else {
         Vec::new()
+    }
+}
+
+/// Which way the MRU tab walk goes (issue #1707).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MruDirection {
+    /// Forward through the visited tabs — ⌘⇧T / ⌃⇧Tab.
+    Next,
+    /// Back through the visited tabs.
+    Prev,
+}
+
+/// Walk the MRU tab history one step and switch to the tab landed on
+/// (issue #1707). The walk is the history's own: [`next`](crate::keybindings::MruHistory::next)
+/// / [`previous`](crate::keybindings::MruHistory::previous) answer the
+/// target, or `None` when the history holds nothing else to walk to —
+/// then the fold is a no-op. Before the walk, entries that no longer
+/// name a live tab are pruned: today every screen is live, but the
+/// hook is where a retiring screen's stale entries would drop.
+fn switch_mru_tab(state: &mut AppState, direction: MruDirection) -> Vec<Effect> {
+    // Prune stale entries first: a screen that is no longer live (a
+    // feature flag turned it off, a screen was retired) must not be
+    // walked to. All screens are live today, so this keeps everything.
+    let live = |screen: &Screen| {
+        matches!(
+            screen,
+            Screen::WorkItems
+                | Screen::Factory
+                | Screen::Triggers
+                | Screen::Memory
+                | Screen::MergeGate
+                | Screen::Dora
+                | Screen::Integrations
+                | Screen::Pipelines
+                | Screen::Automations
+        )
+    };
+    state.mru.prune_stale(live);
+    let target = match direction {
+        MruDirection::Next => state.mru.next(),
+        MruDirection::Prev => state.mru.previous(),
+    };
+    match target {
+        Some(screen) => show_screen(state, screen),
+        None => Vec::new(),
     }
 }
 
@@ -5067,6 +5699,7 @@ mod tests {
                 Effect::LoadItems(0),
                 Effect::LoadHealth(0),
                 Effect::LoadTriggers(0),
+                Effect::LoadAliases(0),
                 Effect::LoadUserState,
             ]
         );
@@ -5085,6 +5718,7 @@ mod tests {
                 Effect::LoadItems(1),
                 Effect::LoadHealth(1),
                 Effect::LoadTriggers(1),
+                Effect::LoadAliases(1),
                 Effect::LoadUserState,
             ]
         );
@@ -5107,7 +5741,8 @@ mod tests {
             vec![
                 Effect::LoadItems(0),
                 Effect::LoadHealth(0),
-                Effect::LoadTriggers(0)
+                Effect::LoadTriggers(0),
+                Effect::LoadAliases(0)
             ]
         );
         // …and the next tick inside the window is quiet again.
@@ -5120,7 +5755,8 @@ mod tests {
             vec![
                 Effect::LoadItems(1),
                 Effect::LoadHealth(1),
-                Effect::LoadTriggers(1)
+                Effect::LoadTriggers(1),
+                Effect::LoadAliases(1)
             ]
         );
         assert_eq!(update(&mut state, Msg::Tick(5)), Vec::<Effect>::new());
@@ -6550,6 +7186,7 @@ mod tests {
                 Effect::LoadItems(0),
                 Effect::LoadHealth(0),
                 Effect::LoadTriggers(0),
+                Effect::LoadAliases(0),
                 Effect::TailRunLog {
                     token: 0,
                     item: subject.clone(),
@@ -6584,6 +7221,7 @@ mod tests {
                 Effect::LoadItems(state.loads.items.latest_token().unwrap()),
                 Effect::LoadHealth(1),
                 Effect::LoadTriggers(1),
+                Effect::LoadAliases(1),
                 Effect::TailRunLog {
                     token: 2,
                     item: subject.clone(),
@@ -6602,8 +7240,8 @@ mod tests {
         // The tab is closed: no tail effect.
         assert_eq!(
             update(&mut state, Msg::Tick(10)).len(),
-            3,
-            "the store and rules load only"
+            4,
+            "the store, rules and aliases load only"
         );
 
         // The item left its live states: no tail either.
@@ -6615,7 +7253,8 @@ mod tests {
             [
                 Effect::LoadItems(_),
                 Effect::LoadHealth(_),
-                Effect::LoadTriggers(_)
+                Effect::LoadTriggers(_),
+                Effect::LoadAliases(_)
             ]
         ));
 
@@ -6631,6 +7270,7 @@ mod tests {
                 Effect::LoadItems(_),
                 Effect::LoadHealth(_),
                 Effect::LoadTriggers(_),
+                Effect::LoadAliases(_),
                 Effect::LoadUserState
             ]
         ));
@@ -6958,6 +7598,7 @@ mod tests {
             matched_ids("", true),
             vec![
                 "steer",
+                "alias",
                 "hold",
                 "release_hold",
                 "retrigger",
@@ -6971,6 +7612,7 @@ mod tests {
                 "show_pipelines",
                 "show_work_items",
                 "show_memory",
+                "open_folder",
             ]
         );
         // Without one, only the view and upkeep commands show.
@@ -6985,7 +7627,8 @@ mod tests {
                 "show_triggers",
                 "show_pipelines",
                 "show_work_items",
-                "show_memory"
+                "show_memory",
+                "open_folder"
             ]
         );
     }
@@ -7018,12 +7661,14 @@ mod tests {
                 "release_hold",
                 "retrigger",
                 "refresh",
+                "alias",
                 "show_triggers",
                 "show_work_items",
                 "show_factory",
                 "clear_filters",
                 "filter_attention",
                 "steer",
+                "open_folder",
             ]
         );
         // Without a selection the item commands drop out, ranks kept —
@@ -7036,7 +7681,8 @@ mod tests {
                 "show_work_items",
                 "show_factory",
                 "clear_filters",
-                "filter_attention"
+                "filter_attention",
+                "open_folder"
             ]
         );
     }
@@ -7191,7 +7837,7 @@ mod tests {
 
     #[test]
     fn refresh_asks_for_everything_the_app_shows() {
-        // With nothing selected: the fleet and the health.
+        // With nothing selected: the fleet, the health and the alias table.
         let mut state = AppState::default();
         assert!(state.selected.is_none());
         assert_eq!(
@@ -7199,7 +7845,8 @@ mod tests {
             vec![
                 Effect::LoadItems(state.loads.items.latest_token().unwrap()),
                 Effect::LoadHealth(state.loads.health.latest_token().unwrap()),
-                Effect::LoadTriggers(state.loads.triggers.latest_token().unwrap())
+                Effect::LoadTriggers(state.loads.triggers.latest_token().unwrap()),
+                Effect::LoadAliases(state.loads.aliases.latest_token().unwrap())
             ]
         );
 
@@ -7211,9 +7858,139 @@ mod tests {
                 Effect::LoadItems(state.loads.items.latest_token().unwrap()),
                 Effect::LoadHealth(state.loads.health.latest_token().unwrap()),
                 Effect::LoadTriggers(state.loads.triggers.latest_token().unwrap()),
+                Effect::LoadAliases(state.loads.aliases.latest_token().unwrap()),
                 Effect::LoadDetail(state.loads.detail.latest_token().unwrap(), subject),
             ]
         );
+    }
+
+    // -- Per-repository display aliases (issue #1673) ---------------------
+
+    #[test]
+    fn alias_stages_then_posts_the_rename_as_written() {
+        let (mut state, subject) = palette_state();
+
+        // Running the alias command opens the same editor the comment
+        // uses, asks for nothing yet, and keeps the palette up.
+        let effects = run_first(&mut state, "alias");
+        assert!(effects.is_empty());
+        assert!(state.palette.open);
+        assert_eq!(state.palette.pending_text.as_deref(), Some(""));
+
+        // Typing folds into the draft, not into the query.
+        let name = "spiral core";
+        update(&mut state, Msg::PaletteQuery(name.into()));
+        assert_eq!(state.palette.pending_text.as_deref(), Some(name));
+        assert_eq!(state.palette.query, "alias");
+
+        // Submitting posts the alias through the subprocess edge — one
+        // SetAlias effect, the name verbatim — and takes the palette
+        // away (issue #1673).
+        let effects = update(&mut state, Msg::SubmitText(name.into()));
+        assert_eq!(
+            effects,
+            vec![Effect::SetAlias {
+                item: subject,
+                alias: name.into(),
+            }],
+            "exactly one rename, verbatim"
+        );
+        assert_eq!(state.palette, PaletteState::default());
+    }
+
+    #[test]
+    fn an_empty_alias_is_no_rename() {
+        let (mut state, _subject) = palette_state();
+        run_first(&mut state, "alias");
+
+        // The draft is empty: submitting asks for nothing and the editor
+        // stays put for the operator to write into.
+        assert!(update(&mut state, Msg::SubmitText(String::new())).is_empty());
+        assert!(state.palette.open);
+        assert!(state.palette.pending_text.is_some());
+    }
+
+    #[test]
+    fn aliases_loaded_replaces_the_table_and_labels_the_items() {
+        let mut state = AppState::default();
+        // The read the test answers: one in-flight request, so the
+        // answer's token is the latest and settles the fold.
+        let token = state.loads.aliases.begin();
+
+        // The worker's read replaces the table wholesale.
+        let mut table = BTreeMap::new();
+        table.insert(
+            "masoudghanbarii/spiral#11".to_string(),
+            "spiral core".to_string(),
+        );
+        update(
+            &mut state,
+            Msg::AliasesLoaded(Request::new(token, Ok(table.clone()))),
+        );
+        assert_eq!(state.aliases, table);
+
+        // A failure keeps whatever the table held. A new request
+        // began, so the next answer must carry its fresh token.
+        let token = state.loads.aliases.begin();
+        update(
+            &mut state,
+            Msg::AliasesLoaded(Request::new(token, Err("the read failed".into()))),
+        );
+        assert_eq!(state.aliases, table);
+
+        // The label helpers: the alias when the table holds one, the
+        // item reference itself otherwise, and an identityless row has
+        // no label either (issue #1673).
+        let subject = item("masoudghanbarii/spiral#11");
+        assert_eq!(alias_for(&table, Some(&subject)), Some("spiral core"));
+        assert_eq!(display_label(&table, Some(&subject)), "spiral core");
+        let other = item("masoudghanbarii/spiral#99");
+        assert_eq!(alias_for(&table, Some(&other)), None);
+        assert_eq!(
+            display_label(&table, Some(&other)),
+            "masoudghanbarii/spiral#99"
+        );
+        assert_eq!(display_label(&table, None), "");
+    }
+
+    #[test]
+    fn alias_finished_toasts_and_reloads_on_success() {
+        let (mut state, _subject) = palette_state();
+
+        // The success: the toast carries the API's words and the table
+        // re-reads, so the new name shows everywhere at once.
+        let effects = update(
+            &mut state,
+            Msg::AliasFinished(Ok(
+                "Aliased masoudghanbarii/spiral#11 as “spiral core”.".into()
+            )),
+        );
+        assert_eq!(
+            effects,
+            vec![Effect::LoadAliases(
+                state.loads.aliases.latest_token().unwrap()
+            )],
+            "a success re-reads the table"
+        );
+        let toast = state.toast.as_ref().expect("the toast");
+        assert!(toast.ok);
+        assert_eq!(
+            toast.text,
+            "Aliased masoudghanbarii/spiral#11 as “spiral core”."
+        );
+        assert_eq!(toast.since, state.now);
+
+        // The failure: the toast carries the error text and nothing
+        // re-reads — the table still holds the old name.
+        state.toast = None;
+        let effects = update(
+            &mut state,
+            Msg::AliasFinished(Err("the alias request failed".into())),
+        );
+        assert_eq!(effects, Vec::<Effect>::new());
+        let toast = state.toast.as_ref().expect("the toast");
+        assert!(!toast.ok);
+        assert_eq!(toast.text, "the alias request failed");
     }
 
     #[test]
@@ -7723,6 +8500,7 @@ mod tests {
                 Effect::LoadItems(0),
                 Effect::LoadHealth(0),
                 Effect::LoadTriggers(0),
+                Effect::LoadAliases(0),
                 Effect::LoadFactory(state.loads.factory.latest_token().unwrap())
             ]
         );
@@ -7738,7 +8516,8 @@ mod tests {
             [
                 Effect::LoadItems(state.loads.items.latest_token().unwrap()),
                 Effect::LoadHealth(state.loads.health.latest_token().unwrap()),
-                Effect::LoadTriggers(state.loads.triggers.latest_token().unwrap())
+                Effect::LoadTriggers(state.loads.triggers.latest_token().unwrap()),
+                Effect::LoadAliases(state.loads.aliases.latest_token().unwrap())
             ]
         );
     }
@@ -7814,15 +8593,20 @@ mod tests {
         let mut state = AppState::default();
         assert_eq!(state.onboarding, None);
 
-        // A first launch: the flow shows and only the shells read is
-        // asked for at once — the project scan stays behind the Project
-        // screen, for a fresh install must open without a prompt. The
-        // user-state fetch rides both launches (issue #297).
+        // A first launch: the flow shows, the desktop host announces
+        // itself, and only the shells read is asked for at once — the
+        // project scan stays behind the Project screen, for a fresh
+        // install must open without a prompt. The user-state fetch
+        // rides both launches (issue #297).
         let effects = update(&mut state, Msg::SettingsLoaded(Settings::default()));
         assert_eq!(
             effects,
-            vec![Effect::LoadShells, Effect::LoadUserState],
-            "the Shell read is asked for at once; the scan is not"
+            vec![
+                Effect::RegisterDesktopHost,
+                Effect::LoadShells,
+                Effect::LoadUserState
+            ],
+            "the host announcement, the Shell read and the user-state fetch are asked for at once; the scan is not"
         );
         assert_eq!(
             state.onboarding.as_ref().map(|flow| flow.step),
@@ -7834,8 +8618,9 @@ mod tests {
             "no scan runs before the Project screen shows"
         );
 
-        // A later launch: no flow, but the user-state fetch still rides
-        // (issue #297) — the backend's map folds behind the answer.
+        // A later launch: no flow, but the host announcement and the
+        // user-state fetch still ride (issues #1695, #297) — the
+        // backend's map folds behind the answer.
         let mut state = AppState::default();
         let settings = Settings {
             onboarding_done: true,
@@ -7843,7 +8628,10 @@ mod tests {
         };
         assert!(!needs_onboarding(&settings));
         let effects = update(&mut state, Msg::SettingsLoaded(settings));
-        assert_eq!(effects, vec![Effect::LoadUserState]);
+        assert_eq!(
+            effects,
+            vec![Effect::RegisterDesktopHost, Effect::LoadUserState]
+        );
         assert_eq!(state.onboarding, None, "an old hand lands on the fleet");
         assert!(state.settings.onboarding_done);
     }
@@ -9011,5 +9799,87 @@ mod tests {
             !effects.contains(&Effect::LoadRunning),
             "the closed sheet's re-read stays off: {effects:?}"
         );
+    }
+
+    // ------------------------------------------------ MRU tab history
+
+    /// The MRU is recorded on the navigation path (issue #1707): a
+    /// `ShowScreen` visit moves the screen to the front of the history,
+    /// a repeat visit never duplicates it, and the walk messages land on
+    /// the tab the history points at.
+    #[test]
+    fn the_mru_records_visits_and_walks_the_recent_tabs() {
+        let mut state = AppState::default();
+        // A fresh state's MRU is empty: the default screen has not been
+        // visited through the navigation path yet.
+        assert!(state.mru.history().is_empty());
+
+        // Two visits: the history is the visit order, most recent first.
+        update(&mut state, Msg::ShowScreen(Screen::Factory));
+        update(&mut state, Msg::ShowScreen(Screen::Triggers));
+        assert_eq!(
+            state.mru.history(),
+            &[Screen::Triggers, Screen::Factory][..],
+            "the visit order, most recent first"
+        );
+
+        // Revisit the factory: it jumps to the front, no duplicate.
+        update(&mut state, Msg::ShowScreen(Screen::Factory));
+        assert_eq!(
+            state.mru.history(),
+            &[Screen::Factory, Screen::Triggers][..]
+        );
+
+        // The walk messages follow the MRU, not the fixed screen order:
+        // next tab is the most recently visited other — the triggers.
+        update(&mut state, Msg::SelectNextTab);
+        assert_eq!(state.screen, Screen::Triggers);
+        assert_eq!(state.mru.current(), Some(Screen::Triggers));
+        assert_eq!(
+            state.mru.history(),
+            &[Screen::Triggers, Screen::Factory][..]
+        );
+
+        // And back again: the factory.
+        update(&mut state, Msg::SelectPrevTab);
+        assert_eq!(state.screen, Screen::Factory);
+    }
+
+    /// A tab walk on an empty history is a no-op (issue #1707): nothing
+    /// to walk to, the screen does not move — the walk messages carry no
+    /// effects either.
+    #[test]
+    fn the_tab_walk_is_a_noop_without_history() {
+        let mut state = AppState::default();
+        let effects = update(&mut state, Msg::SelectNextTab);
+        assert!(
+            effects.is_empty(),
+            "no effects on a no-op walk: {effects:?}"
+        );
+        let effects = update(&mut state, Msg::SelectPrevTab);
+        assert!(
+            effects.is_empty(),
+            "no effects on a no-op walk: {effects:?}"
+        );
+        assert_eq!(state.screen, Screen::WorkItems);
+    }
+
+    /// A walk to a stale entry drops it and keeps going (issue #1707):
+    /// `prune_stale` empties the dead tabs out of the history before the
+    /// walk, so the operator never lands on a tab that no longer exists.
+    #[test]
+    fn a_stale_entry_is_pruned_before_the_walk() {
+        let mut state = AppState::default();
+        update(&mut state, Msg::ShowScreen(Screen::Factory));
+        update(&mut state, Msg::ShowScreen(Screen::Triggers));
+        // Retire the factory tab behind the history's back. It is not
+        // the current tab (the triggers are), so the prune can drop it.
+        state.mru.prune_stale(|s| *s != Screen::Factory);
+        assert_eq!(state.mru.history(), &[Screen::Triggers][..]);
+
+        // The walk has nothing else to land on: a no-op, the screen
+        // stays. (The stale entry never made it into a walk target.)
+        update(&mut state, Msg::SelectNextTab);
+        assert_eq!(state.screen, Screen::Triggers);
     }
 }

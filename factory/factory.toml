@@ -1013,33 +1013,55 @@ reviewers = []
 # panicking-call-free outside its tests), captured with
 # `verify quality capture --root .. --allow-raise`; every other limit
 # is untouched.
+# issue #1695: the ratchet moves for the desktop-control channel
+# (docs/features/1695-desktop-control-channel.md): the serve registry's
+# lock/unwrap paths and the app-side host worker's HTTP/JSON plumbing,
+# plus the desktop contract tests — every panicking call is a test
+# verdict, a fixture or a registry lock unwrap (the server's established
+# style); the pure path gate and the span builders are panicking-call-
+# free. Captured with `verify quality capture --root .. --allow-raise`;
+# every other limit is untouched.
+
+
+
+
+
+# issue #1668: the ratchet moves for the bounded UI state architecture
+# (docs/features/1668-bounded-ui-state.md): the two `#[allow(dead_code)]`
+# attributes are the regression-test fixtures that prove the frame-scope
+# borrow contract (the fields exist only to be observed by tests, and
+# removing them would remove the proof); the panicking calls are
+# `ItemRef::parse(...).unwrap()` fixture builders and test verdicts in
+# the ui_state tests — every one is a test path, none is a production
+# path. Captured with `verify quality capture --root .. --allow-raise`;
+# every other limit is untouched.
+# issue #1650: the ratchet moves for the desktop Automations panel
+# (docs/features/1650-desktop-automations-panel.md): the eight
+# panicking calls are `latest_token().unwrap()` and `expect` test
+# verdicts in the automations, keybinding UI and user-state store tests
+# (stale-token, retry, editor and same-millisecond-stamp fixtures) —
+# the fold's and the store's own paths are panicking-call-free;
+# captured with `verify quality capture --root .. --allow-raise`;
+# every other limit is untouched.
+
 
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
-limit = 64
-since = "2026-12-22T07:17:15Z"
-# Ratchet (#1699): panicking_calls 5991 -> 6006 for the eligibility
-# regression tests' round-trip assertions and constructors; every other
-# limit is untouched.
-# Ratchet (#1775): panicking_calls 5964 -> 5983 for the commit-graph
-# route's contract regressions and fixtures; every other limit is
-# untouched.
-# Ratchet (#1709): panicking_calls 5983 -> 5988 for the live agent
-# sheet's running-snapshot regressions and the egui sheet tests; every
-# other limit is untouched.
+limit = 67
+since = "2026-12-22T20:04:06Z"
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 6006
-since = "2026-12-22T07:17:15Z"
+limit = 6158
+since = "2026-12-22T20:04:06Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-22T07:17:15Z"
+since = "2026-12-22T20:04:06Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 16
-since = "2026-12-22T07:17:15Z"
+since = "2026-12-22T20:04:06Z"
 [confidence_gate]
 mode = "shadow"
 [flags]
