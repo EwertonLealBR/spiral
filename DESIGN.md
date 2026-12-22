@@ -77,10 +77,10 @@ Every `ItemState` variant (`spiral-core::state`) and its color:
 | gold700 | `#8F5F00` | Quiet gold outlines, large fills |
 | gold900 | `#3A2800` | Washes and shadows behind gold |
 | onGold | `#1A1200` | Text on top of any gold fill |
-| success | `#4ADE80` | Positive, running-late states (with glyph) |
-| warning | `#FB923C` | Parked attention (with glyph) |
-| error | `#F87171` | Failure and rollback (with glyph) |
-| info | `#7DD3FC` | Verifying and review-pending states (with glyph) |
+| success | `#86A98F` | Positive, running-late states (with glyph) |
+| warning | `#C9904F` | Parked attention (with glyph) |
+| error | `#C96F63` | Failure and rollback (with glyph) |
+| info | `#8B95A7` | Verifying and review-pending states (with glyph) |
 
 ### alpha
 

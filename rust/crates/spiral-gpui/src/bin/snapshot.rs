@@ -24,6 +24,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Arc::new(()),
         current_headless_renderer,
     );
+    cx.update(spiral_gpui::fonts::load);
     let handle = cx.open_window(size(px(1440.0), px(900.0)), |_, cx| cx.new(|_| Gallery))?;
     cx.run_until_parked();
     let image = cx.capture_screenshot(handle.into())?;

@@ -309,6 +309,7 @@ impl Render for Shell {
 
 fn main() {
     application().run(|cx: &mut App| {
+        spiral_gpui::fonts::load(cx);
         gpui_component::init(cx);
         {
             let t = gpui_component::Theme::global_mut(cx);
