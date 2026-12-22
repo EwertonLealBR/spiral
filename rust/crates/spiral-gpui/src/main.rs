@@ -20,7 +20,8 @@ mod theme;
 
 use theme::{
     BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, ERROR, GOLD400, GROUND,
-    HEADING_SIZE, LABEL_SIZE, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
+    HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
+    WARNING,
 };
 
 struct Shell {
@@ -310,6 +311,18 @@ impl Render for Shell {
 
 fn main() {
     application().run(|cx: &mut App| {
+        gpui_component::init(cx);
+        {
+            let t = gpui_component::Theme::global_mut(cx);
+            t.font_family = theme::FONT_UI.into();
+            t.mono_font_family = theme::FONT_MONO.into();
+            t.font_size = px(theme::BODY_SIZE);
+            t.colors.background = rgb(GROUND).into();
+            t.colors.foreground = rgb(TEXT).into();
+            t.colors.border = rgb(BORDER).into();
+            t.colors.accent = rgb(GOLD400).into();
+            t.colors.accent_foreground = rgb(ON_GOLD).into();
+        }
         let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
         cx.open_window(
             WindowOptions {
