@@ -22,10 +22,10 @@ pub const GOLD600: u32 = 0xCC8A00;
 pub const GOLD700: u32 = 0x8F5F00;
 pub const GOLD900: u32 = 0x3A2800;
 pub const ON_GOLD: u32 = 0x1A1200;
-pub const SUCCESS: u32 = 0x4ADE80;
-pub const WARNING: u32 = 0xFB923C;
-pub const ERROR: u32 = 0xF87171;
-pub const INFO: u32 = 0x7DD3FC;
+pub const SUCCESS: u32 = 0x86A98F;
+pub const WARNING: u32 = 0xC9904F;
+pub const ERROR: u32 = 0xC96F63;
+pub const INFO: u32 = 0x8B95A7;
 
 // Alpha (for gold washes and focus rings)
 pub const ALPHA_GOLD_SELECTION: f32 = 0.14;

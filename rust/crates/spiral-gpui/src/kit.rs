@@ -12,10 +12,10 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_DISPLAY, FONT_MONO, FONT_UI,
-    GOLD400, HEADING_SIZE, LABEL_SIZE, LABEL_WEIGHT, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM,
-    SPACE_S1, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
-    TITLE_WEIGHT, WARNING,
+    BODY_SIZE, BORDER, BORDER_STRONG, CODE_SIZE, CONTROL_HEIGHT_MD, FONT_DISPLAY, FONT_MONO,
+    FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE, LABEL_WEIGHT, ON_GOLD,
+    RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED,
+    TEXT_SOFT, TITLE_WEIGHT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -53,9 +53,9 @@ pub fn tab_card(
     let mut card = div()
         .flex()
         .flex_col()
-        .gap(px(SPACE_S1))
-        .p(px(SPACE_S3))
-        .rounded(px(RADIUS_MD))
+        .gap(px(SPACE_S2))
+        .p(px(SPACE_S4))
+        .rounded(px(RADIUS_LG))
         .bg(rgb(if active { SURFACE2 } else { SURFACE1 }))
         .border_l(px(3.0))
         .border_color(rgb(if active { BORDER_STRONG } else { BORDER }));
@@ -66,13 +66,13 @@ pub fn tab_card(
             .justify_between()
             .font_family(FONT_UI)
             .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
-            .text_size(px(CODE_SIZE))
+            .text_size(px(BODY_SIZE))
             .text_color(rgb(TEXT))
             .child(title)
             .child(
                 div()
                     .font_family(FONT_MONO)
-                    .text_size(px(CAPTION_SIZE))
+                    .text_size(px(LABEL_SIZE))
                     .text_color(rgb(TEXT_MUTED))
                     .child(shortcut),
             ),
@@ -81,7 +81,7 @@ pub fn tab_card(
         card = card.child(
             div()
                 .font_family(FONT_UI)
-                .text_size(px(CAPTION_SIZE))
+                .text_size(px(LABEL_SIZE))
                 .text_color(rgb(TEXT_MUTED))
                 .child(detail),
         );
@@ -102,11 +102,11 @@ pub fn work_item_row(
         .flex()
         .flex_row()
         .items_center()
-        .h(px(32.0))
         .border_b_1()
-        .border_color(rgb(BORDER));
+        .border_color(rgb(BORDER))
+        .when(live, |row| row.bg(gpui::rgba(0xFFC21A14)));
     if live {
-        row = row.child(div().w(px(3.0)).h_full().bg(rgb(GOLD400)));
+        row = row.child(div().w(px(2.0)).h_full().bg(rgb(GOLD400)));
     }
     row.child(
         div()
@@ -114,7 +114,8 @@ pub fn work_item_row(
             .flex_row()
             .items_center()
             .gap(px(SPACE_S3))
-            .px(px(14.0))
+            .px(px(16.0))
+            .py(px(14.0))
             .flex_1()
             .child(
                 div()
@@ -134,13 +135,13 @@ pub fn work_item_row(
                         div()
                             .font_family(FONT_UI)
                             .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
-                            .text_size(px(CODE_SIZE))
+                            .text_size(px(BODY_SIZE))
                             .child(title),
                     )
                     .child(
                         div()
-                            .font_family(FONT_MONO)
-                            .text_size(px(CAPTION_SIZE))
+                            .font_family(FONT_UI)
+                            .text_size(px(LABEL_SIZE))
                             .text_color(rgb(TEXT_MUTED))
                             .child(meta),
                     ),
@@ -150,37 +151,43 @@ pub fn work_item_row(
 }
 
 /// Label-only status chip, for rows that already show the glyph.
-pub fn label_badge(label: SharedString, color: u32) -> impl IntoElement {
+pub fn label_badge(label: SharedString, _color: u32) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .px(px(SPACE_S2))
-        .py(px(SPACE_S1))
-        .rounded(px(RADIUS_SM))
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(999.0))
         .border_1()
         .border_color(rgb(BORDER))
-        .font_family(FONT_MONO)
-        .text_size(px(CAPTION_SIZE))
-        .text_color(rgb(color))
+        .bg(rgb(SURFACE1))
+        .font_family(FONT_UI)
+        .text_size(px(LABEL_SIZE))
+        .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
+        .text_color(rgb(TEXT_SOFT))
         .child(label)
 }
 
-/// Status is always glyph + label; the caller passes both together.
 pub fn state_badge(glyph: SharedString, label: SharedString, color: u32) -> impl IntoElement {
     div()
         .flex()
         .items_center()
-        .gap(px(SPACE_S1))
-        .px(px(SPACE_S2))
-        .py(px(SPACE_S1))
-        .rounded(px(RADIUS_SM))
+        .gap(px(7.0))
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(999.0))
         .border_1()
         .border_color(rgb(BORDER))
-        .font_family(FONT_MONO)
-        .text_size(px(CAPTION_SIZE))
-        .text_color(rgb(color))
-        .child(glyph)
-        .child(" ")
+        .bg(rgb(SURFACE1))
+        .font_family(FONT_UI)
+        .text_size(px(LABEL_SIZE))
+        .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
+        .text_color(rgb(TEXT_SOFT))
+        .child(if glyph == "●" {
+            div().size(px(6.0)).rounded_full().bg(rgb(color))
+        } else {
+            div().text_color(rgb(color)).child(glyph)
+        })
         .child(label)
 }
 
@@ -195,12 +202,14 @@ pub enum ButtonKind {
 /// Text button. `Primary` is the screen's gold element.
 pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
     let mut button = div()
-        .px(px(SPACE_S3))
-        .py(px(SPACE_S2))
+        .flex()
+        .items_center()
+        .h(px(CONTROL_HEIGHT_MD))
+        .px(px(SPACE_S4))
         .rounded(px(RADIUS_MD))
         .font_family(FONT_UI)
-        .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
-        .text_size(px(LABEL_SIZE));
+        .font_weight(gpui::FontWeight(HEADING_WEIGHT as f32))
+        .text_size(px(CODE_SIZE));
     match kind {
         ButtonKind::Primary => {
             button = button.bg(rgb(GOLD400)).text_color(rgb(ON_GOLD));
@@ -218,7 +227,7 @@ pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
             button = button
                 .border_1()
                 .border_color(rgb(BORDER_STRONG))
-                .text_color(rgb(crate::theme::ERROR));
+                .text_color(rgb(TEXT_SOFT));
         }
     }
     button.child(label)
@@ -228,18 +237,18 @@ pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
 pub fn toggle(on: bool) -> impl IntoElement {
     let track = div()
         .w(px(40.0))
-        .h(px(23.0))
+        .h(px(24.0))
         .p(px(2.0))
-        .rounded(px(RADIUS_LG))
+        .rounded(px(999.0))
         .flex()
         .items_center()
-        .bg(rgb(if on { GOLD400 } else { BORDER_STRONG }));
+        .bg(rgb(if on { GOLD600 } else { BORDER_STRONG }));
     let track = if on {
         track.justify_end()
     } else {
         track.justify_start()
     };
-    track.child(div().size(px(19.0)).rounded_full().bg(rgb(TEXT)))
+    track.child(div().size(px(18.0)).rounded_full().bg(rgb(TEXT)))
 }
 
 /// A settings row: label, optional description, and the control on the right.
@@ -266,14 +275,14 @@ pub fn settings_row(
                     div()
                         .font_family(FONT_UI)
                         .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
-                        .text_size(px(CODE_SIZE))
+                        .text_size(px(BODY_SIZE))
                         .child(label),
                 )
                 .when_some(description, |col, description| {
                     col.child(
                         div()
                             .font_family(FONT_UI)
-                            .text_size(px(CAPTION_SIZE))
+                            .text_size(px(LABEL_SIZE))
                             .text_color(rgb(TEXT_MUTED))
                             .child(description),
                     )
@@ -287,16 +296,20 @@ pub fn composer_chip(glyph: SharedString, text: SharedString, warning: bool) -> 
     div()
         .flex()
         .items_center()
-        .gap(px(SPACE_S1))
-        .px(px(SPACE_S2))
-        .py(px(SPACE_S1))
-        .rounded(px(RADIUS_SM))
+        .gap(px(7.0))
+        .h(px(28.0))
+        .px(px(10.0))
+        .rounded(px(RADIUS_MD))
         .border_1()
         .border_color(rgb(BORDER))
         .font_family(crate::theme::FONT_MONO)
-        .text_size(px(CAPTION_SIZE))
-        .text_color(rgb(if warning { WARNING } else { TEXT_SOFT }))
-        .child(glyph)
+        .text_size(px(LABEL_SIZE))
+        .text_color(rgb(TEXT_SOFT))
+        .child(
+            div()
+                .text_color(rgb(if warning { WARNING } else { TEXT_SOFT }))
+                .child(glyph),
+        )
         .child(" ")
         .child(text)
 }
