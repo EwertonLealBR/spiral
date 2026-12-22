@@ -14,23 +14,26 @@ use gpui_platform::application;
 use spiral_core::app::fleet;
 use spiral_core::span::ItemRef;
 use spiral_core::state::{ItemState, ItemView};
-use spiral_gpui::shell::{title_bar, working_tree_diff, TitleBarStatus};
+use spiral_gpui::kit::SessionTab;
+use spiral_gpui::shell::{
+    current_branch, tabs_panel, title_bar, working_tree_diff, TitleBarStatus,
+};
 use std::collections::BTreeSet;
 
 use spiral_gpui::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400, GROUND,
-    HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
+    BODY_SIZE, BORDER, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400, GROUND, HEADING_SIZE,
+    ON_GOLD, SUCCESS, TEXT, TEXT_MUTED, TEXT_SOFT,
 };
 
 struct Shell {
     status: Option<TitleBarStatus>,
+    branch: Option<SharedString>,
     tabs: Vec<SharedString>,
-    active: usize,
     items: Vec<ItemView>,
 }
 
 impl Shell {
-    fn new(status: Option<TitleBarStatus>) -> Self {
+    fn new(status: Option<TitleBarStatus>, branch: Option<SharedString>) -> Self {
         // Fixture from core types: an `ItemView` (the shape
         // `spiral_core::state::fold` produces) parsed through core's own
         // `ItemRef`, and the fleet count from `spiral_core::app::fleet`. Real
@@ -44,72 +47,10 @@ impl Shell {
         };
         Self {
             status,
+            branch,
             tabs: vec!["New agent conversation".into(), "Settings".into()],
-            active: 0,
             items: vec![item],
         }
-    }
-
-    fn tabs_panel(&self) -> impl IntoElement {
-        let repo = fleet(&self.items, &BTreeSet::new())
-            .first()
-            .map(|r| r.repo.clone())
-            .unwrap_or_else(|| "no repo".into());
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .w(px(240.0))
-            .h_full()
-            .p(px(12.0))
-            .bg(rgb(SURFACE1))
-            .child(
-                div()
-                    .text_size(px(LABEL_SIZE))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Search tabs… ＋"),
-            );
-
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let active = i == self.active;
-            let mut card = div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p(px(10.0))
-                .rounded_md()
-                .bg(rgb(if active { SURFACE2 } else { SURFACE1 }));
-            if active {
-                // Selection uses a neutral edge; the view's single gold element is
-                // the live building glyph below.
-                card = card.border_l(px(3.0)).border_color(rgb(BORDER_STRONG));
-            }
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .text_size(px(CODE_SIZE))
-                    .text_color(rgb(TEXT))
-                    .child(format!("● {tab}"))
-                    .child(
-                        div()
-                            .text_size(px(CAPTION_SIZE))
-                            .text_color(rgb(TEXT_MUTED))
-                            .child(format!("⌘{}", i + 1)),
-                    ),
-            );
-            if active {
-                card = card.child(
-                    div()
-                        .text_size(px(CAPTION_SIZE))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(format!("⎇ {repo}")),
-                );
-            }
-            panel = panel.child(card);
-        }
-        panel
     }
 
     fn work_item_row(&self) -> impl IntoElement {
@@ -243,8 +184,22 @@ impl Render for Shell {
                     .flex()
                     .flex_row()
                     .flex_1()
-                    .child(self.tabs_panel())
-                    .child(div().w(px(1.0)).h_full().bg(rgb(BORDER)))
+                    .child({
+                        let session = SessionTab {
+                            title: format!("● {}", self.tabs[0]).into(),
+                            shortcut: "⌘1".into(),
+                            detail: self
+                                .branch
+                                .as_ref()
+                                .map(|branch| format!("⎇ {branch}").into()),
+                        };
+                        let settings = SessionTab {
+                            title: "⚙ Settings".into(),
+                            shortcut: "⌘2".into(),
+                            detail: None,
+                        };
+                        tabs_panel(&session, &settings)
+                    })
                     .child(self.work_items()),
             )
     }
@@ -254,6 +209,7 @@ fn main() {
     // Read the working tree before the window opens: the bar shows this
     // repository's real counts, and the UI thread never runs git.
     let status = working_tree_diff();
+    let branch = current_branch();
     application().run(move |cx: &mut App| {
         spiral_gpui::fonts::load(cx);
         gpui_component::init(cx);
@@ -274,7 +230,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Shell::new(status)),
+            |_, cx| cx.new(|_| Shell::new(status, branch)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

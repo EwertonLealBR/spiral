@@ -69,6 +69,18 @@ pub const CAPTION_SIZE: f32 = 11.0;
 pub const CAPTION_LINE: f32 = 14.0;
 pub const CAPTION_WEIGHT: u16 = 500;
 pub const CAPTION_FAMILY: &str = FONT_UI;
+pub const MICRO_SIZE: f32 = 10.0;
+pub const MICRO_LINE: f32 = 14.0;
+pub const MICRO_WEIGHT: u16 = 400;
+pub const MICRO_FAMILY: &str = FONT_MONO;
+pub const SIDEBAR_TITLE_SIZE: f32 = 15.0;
+pub const SIDEBAR_TITLE_LINE: f32 = 20.0;
+pub const SIDEBAR_TITLE_WEIGHT: u16 = 700;
+pub const SIDEBAR_TITLE_FAMILY: &str = FONT_DISPLAY;
+pub const BADGE_SIZE: f32 = 10.0;
+pub const BADGE_LINE: f32 = 14.0;
+pub const BADGE_WEIGHT: u16 = 700;
+pub const BADGE_FAMILY: &str = FONT_UI;
 
 // Spacing (4px grid)
 pub const SPACE_S1: f32 = 4.0;
