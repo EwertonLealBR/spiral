@@ -498,6 +498,26 @@ pub struct ItemView {
     /// failure — a pre-#169 item serialises exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_instructions: Option<String>,
+    /// The environment-eligibility evaluations of this item (issue
+    /// #1699): every `eligibility_evaluated` record the trace carries,
+    /// newest-first, each one marked [`EligibilityEvaluation::stale`]
+    /// when a newer evaluation for the same environment supersedes it.
+    /// The trace keeps *every* evaluation — a failing-then-recovering
+    /// scratch root folds to the fresh verdict, but the earlier record
+    /// stays visible and marked stale, so nothing about the rejection
+    /// history is silently dropped. Empty while the item never saw an
+    /// evaluation — a pre-#1699 item serialises exactly as before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eligibility_evaluations: Vec<crate::eligibility::EligibilityEvaluation>,
+    /// The fallback decisions of this item (issue #1699): every
+    /// `fallback_chosen` record the trace carries, newest-first — each
+    /// naming the rejected environment, its reason code, and the chosen
+    /// replacement. A reassignment without a named rejected environment
+    /// is the silent fallback this issue exists to stop, and the
+    /// fallback record's shape makes that unspellable. Empty while the
+    /// item never saw a reassignment.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<crate::eligibility::FallbackDecision>,
 }
 
 /// `skip_serializing_if` for the archive flag (issue #189): a false never
@@ -1299,6 +1319,32 @@ pub fn fold_traced(spans: &[Span], mut trace: Option<&mut Vec<Transition>>) -> I
                     state = Some(ItemState::Parked);
                 }
             }
+            // The environment-eligibility records (issue #1699): the
+            // daemon's evaluation pass, same source discipline as the
+            // confidence gate — a `daemon`-sourced record is the
+            // evaluation; the same kind from any other source is inert
+            // (an agent-injected span can never pose as a verdict).
+            // Evaluations accumulate newest-first and never move
+            // `state`: the assignment map's decision is the daemon's
+            // to make, and the fold only carries what it recorded.
+            // The staleness pass after the loop marks every record
+            // superseded by a newer evaluation of the same environment
+            // stale — the record stays (the trace keeps every
+            // evaluation), so a failing-then-recovering scratch root
+            // folds to the fresh verdict while the failure history
+            // stays visible. Fallback records accumulate the same way:
+            // each names the rejected environment, its reason, and the
+            // chosen replacement — the silent fallback is unspellable.
+            "eligibility_evaluated" if span.source == crate::eligibility::SOURCE => {
+                if let Some(evaluation) = crate::eligibility::evaluation_of_span(span) {
+                    view.eligibility_evaluations.push(evaluation);
+                }
+            }
+            "fallback_chosen" if span.source == crate::eligibility::SOURCE => {
+                if let Some(fallback) = crate::eligibility::fallback_of_span(span) {
+                    view.fallbacks.push(fallback);
+                }
+            }
             // The review-history snapshot (issue #204): the verify
             // stage's fold of the pull request's fetched review
             // history. `spiral`-sourced like the review spans — the
@@ -1369,6 +1415,21 @@ pub fn fold_traced(spans: &[Span], mut trace: Option<&mut Vec<Transition>>) -> I
     }
 
     view.unreleased = state == Some(ItemState::Merged) && !released_after_merge;
+    // The eligibility ordering (issue #1699): evaluations and fallbacks
+    // newest-first (the spans arrive oldest-first, so the accumulated
+    // lists are reversed), then the staleness pass — for every
+    // environment, the newest evaluation keeps its place and every
+    // earlier one is marked stale. The record stays: the trace keeps
+    // every evaluation, and a superseded soft condition (a cooldown
+    // that later expires) is visible history, never a rewritten one.
+    view.eligibility_evaluations.reverse();
+    view.fallbacks.reverse();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for evaluation in &mut view.eligibility_evaluations {
+        if !seen.insert(evaluation.environment.clone()) {
+            evaluation.stale = true;
+        }
+    }
     // Intake source attribution (issue #106): the item's first-carried
     // spellings, each field independently (the fold's state work never
     // reads them, so they are set in one place, after the span loop).

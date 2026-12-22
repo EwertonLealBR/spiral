@@ -844,6 +844,31 @@ pub fn summary(span: &Span) -> String {
                 _ => "permission granted".to_string(),
             }
         }
+        "eligibility_evaluated" => {
+            // The daemon's environment evaluation (issue #1699): the
+            // environment and its verdict, with the reason code when the
+            // verdict is ineligible — the assignment map's decision, in
+            // words. The reason is the machine-checkable code; the
+            // message stays display data.
+            let environment = attr_str(&span.attrs, "environment").unwrap_or_else(|| "?".into());
+            match attr_str(&span.attrs, "verdict").as_deref() {
+                Some("eligible") => format!("environment {environment}: eligible"),
+                Some("ineligible") => {
+                    let reason = attr_str(&span.attrs, "reason").unwrap_or_else(|| "?".into());
+                    format!("environment {environment}: ineligible ({reason})")
+                }
+                _ => format!("environment {environment}"),
+            }
+        }
+        "fallback_chosen" => {
+            // The reassignment (issue #1699): the rejected environment
+            // with its reason code, and the chosen replacement — the
+            // silent fallback's counter-record, named in words.
+            let rejected = attr_str(&span.attrs, "rejected").unwrap_or_else(|| "?".into());
+            let reason = attr_str(&span.attrs, "reason").unwrap_or_else(|| "?".into());
+            let chosen = attr_str(&span.attrs, "chosen").unwrap_or_else(|| "?".into());
+            format!("fallback: {rejected} ({reason}) → {chosen}")
+        }
         other => {
             let attrs = serde_json::to_string(&span.attrs).unwrap_or_default();
             if attrs == "{}" {
@@ -888,6 +913,12 @@ pub fn failure(span: &Span) -> bool {
         // The permission gate's verdict (issue #157): a denial is the
         // failure class of this run; a grant is never one.
         "permission_denied" => true,
+        // The eligibility verdict (issue #1699): an ineligible
+        // environment is a failure class of the assignment map; the
+        // fallback record is its consequence, not a failure itself.
+        "eligibility_evaluated" => {
+            attr_str(&span.attrs, "verdict").as_deref() == Some("ineligible")
+        }
         _ => false,
     }
 }

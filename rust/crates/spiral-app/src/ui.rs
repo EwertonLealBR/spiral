@@ -796,6 +796,8 @@ fn inspector(state: &AppState, ui: &mut Ui) -> Vec<Msg> {
     ui.add_space(8.0);
     scorecards(detail, ui);
     ui.add_space(8.0);
+    eligibility(detail, ui);
+    ui.add_space(8.0);
     timeline(state, detail, ui, &mut msgs);
 
     ui.add_space(8.0);
@@ -1185,6 +1187,71 @@ fn scorecards(detail: &ItemDetail, ui: &mut Ui) {
             ui.end_row();
         }
     });
+}
+
+/// The environment-eligibility section (issue #1699): one line per
+/// evaluation the daemon recorded for this item — the verdict inline,
+/// the reason code as the stable token, and the observed values for the
+/// hard conditions worth reading. Every line gates on the reason code,
+/// never on the message prose: soft conditions (retryable by
+/// construction) render in WARNING, hard disqualifications in ERROR, and
+/// a superseded record renders weak with a "stale" mark. The fallback
+/// decisions get their own distinct treatment — a `→` arrow line the
+/// verdict lines never use — so a reassignment reads as a different kind
+/// of fact than a verdict. A trace without evaluations says so.
+fn eligibility(detail: &ItemDetail, ui: &mut Ui) {
+    use spiral_core::eligibility::Verdict;
+    let view = &detail.view;
+    if view.eligibility_evaluations.is_empty() && view.fallbacks.is_empty() {
+        return;
+    }
+    ui.heading("Environment eligibility");
+    for evaluation in &view.eligibility_evaluations {
+        let hard = evaluation
+            .reason
+            .as_ref()
+            .is_some_and(|reason| reason.is_hard());
+        let (glyph, color) = match evaluation.verdict {
+            // ✓ eligible: a settled pass
+            Verdict::Eligible => ("●", tokens::SUCCESS),
+            // ✕ ineligible: a soft condition is retryable (warning), a
+            // hard disqualification is not (error)
+            Verdict::Ineligible if hard => ("●", tokens::ERROR),
+            Verdict::Ineligible => ("●", tokens::WARNING),
+        };
+        let reason = evaluation
+            .reason
+            .as_ref()
+            .map(|reason| format!(" · {}", reason.as_str()))
+            .unwrap_or_default();
+        let stale = if evaluation.stale { " · stale" } else { "" };
+        let label = format!("{glyph} {env}{reason}{stale}", env = evaluation.environment,);
+        ui.colored_label(color, label);
+        // The observed values are display data under the verdict — the
+        // lossy-logging guard's payload, readable without parsing JSON.
+        for (key, value) in &evaluation.observed {
+            ui.colored_label(tokens::TEXT_MUTED, format!("    {key}: {}", value));
+        }
+    }
+    for fallback in &view.fallbacks {
+        fallback_line(fallback, ui);
+    }
+}
+
+/// One fallback decision's line (issue #1699): the distinct visual
+/// treatment — an arrow from the rejected environment (with its reason
+/// code) to the chosen replacement, in INFO. The arrow glyph is the
+/// fallback's signature: verdict lines never use it.
+fn fallback_line(fallback: &spiral_core::eligibility::FallbackDecision, ui: &mut Ui) {
+    ui.colored_label(
+        tokens::INFO,
+        format!(
+            "↳ fallback: {} ({}) → {}",
+            fallback.rejected,
+            fallback.reason.as_str(),
+            fallback.chosen,
+        ),
+    );
 }
 
 /// The timeline section (ADR-0001 A3): one strong header per run group —
