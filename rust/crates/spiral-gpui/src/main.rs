@@ -14,22 +14,23 @@ use gpui_platform::application;
 use spiral_core::app::fleet;
 use spiral_core::span::ItemRef;
 use spiral_core::state::{ItemState, ItemView};
+use spiral_gpui::shell::{title_bar, working_tree_diff, TitleBarStatus};
 use std::collections::BTreeSet;
 
 use spiral_gpui::theme::{
-    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, ERROR, FONT_MONO, FONT_UI, GOLD400,
-    GROUND, HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED,
-    TEXT_SOFT, WARNING,
+    BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_MONO, FONT_UI, GOLD400, GROUND,
+    HEADING_SIZE, LABEL_SIZE, ON_GOLD, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
 };
 
 struct Shell {
+    status: Option<TitleBarStatus>,
     tabs: Vec<SharedString>,
     active: usize,
     items: Vec<ItemView>,
 }
 
 impl Shell {
-    fn new() -> Self {
+    fn new(status: Option<TitleBarStatus>) -> Self {
         // Fixture from core types: an `ItemView` (the shape
         // `spiral_core::state::fold` produces) parsed through core's own
         // `ItemRef`, and the fleet count from `spiral_core::app::fleet`. Real
@@ -42,69 +43,11 @@ impl Shell {
             ..Default::default()
         };
         Self {
+            status,
             tabs: vec!["New agent conversation".into(), "Settings".into()],
             active: 0,
             items: vec![item],
         }
-    }
-
-    fn title_bar(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_4()
-            .h(px(44.0))
-            .px(px(16.0))
-            .bg(rgb(SURFACE1))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(ERROR)))
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(WARNING)))
-                    .child(div().size(px(12.0)).rounded_full().bg(rgb(SUCCESS))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_5()
-                    .text_size(px(CODE_SIZE))
-                    .text_color(rgb(TEXT_SOFT))
-                    .child(div().text_color(rgb(TEXT)).child("Spiral"))
-                    .child("File")
-                    .child("Edit")
-                    .child("View")
-                    .child("Tab")
-                    .child("Blocks")
-                    .child("AI")
-                    .child("Drive")
-                    .child("Window")
-                    .child("Help"),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .mr_auto()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(340.0))
-                    .h(px(28.0))
-                    .rounded_md()
-                    .bg(rgb(SURFACE2))
-                    .text_size(px(LABEL_SIZE))
-                    .text_color(rgb(TEXT_MUTED))
-                    .child("Search sessions, agents, files…"),
-            )
-            .child(
-                div()
-                    .text_size(px(LABEL_SIZE))
-                    .text_color(rgb(SUCCESS))
-                    .child("● stream healthy"),
-            )
     }
 
     fn tabs_panel(&self) -> impl IntoElement {
@@ -294,7 +237,7 @@ impl Render for Shell {
             .size_full()
             .bg(rgb(GROUND))
             .text_color(rgb(TEXT))
-            .child(self.title_bar())
+            .child(title_bar(self.status.clone()))
             .child(
                 div()
                     .flex()
@@ -308,7 +251,10 @@ impl Render for Shell {
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
+    // Read the working tree before the window opens: the bar shows this
+    // repository's real counts, and the UI thread never runs git.
+    let status = working_tree_diff();
+    application().run(move |cx: &mut App| {
         spiral_gpui::fonts::load(cx);
         gpui_component::init(cx);
         {
@@ -328,7 +274,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Shell::new()),
+            |_, cx| cx.new(|_| Shell::new(status)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

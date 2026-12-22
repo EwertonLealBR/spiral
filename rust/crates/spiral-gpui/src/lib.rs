@@ -5,4 +5,5 @@
 pub mod fonts;
 pub mod gallery;
 pub mod kit;
+pub mod shell;
 pub mod theme;

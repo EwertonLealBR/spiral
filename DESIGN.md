@@ -16,6 +16,10 @@ progress and the live cursor — nothing decorative.
 **Focus is always visible.** Every focusable control shows a gold border
 (`elevation.focus.border` = `gold400`) plus a 3px ring at 25% alpha.
 
+**Window chrome is not status.** The three title-bar dots are macOS window
+controls taken from the frame; they are the only place `chromeClose`,
+`chromeMinimize` and `chromeZoom` appear and they never indicate work state.
+
 **Status color is never alone.** `success`, `warning`, `error`, `info` always
 appear with a glyph or label (from `glyph()` in `spiral-core::app`); color is
 never the sole signal.
@@ -81,6 +85,9 @@ Every `ItemState` variant (`spiral-core::state`) and its color:
 | warning | `#C9904F` | Parked attention (with glyph) |
 | error | `#C96F63` | Failure and rollback (with glyph) |
 | info | `#8B95A7` | Verifying and review-pending states (with glyph) |
+| chromeClose | `#F87171` | macOS window control, close (chrome only) |
+| chromeMinimize | `#FFC21A` | macOS window control, minimize (chrome only) |
+| chromeZoom | `#4ADE80` | macOS window control, zoom (chrome only) |
 
 ### alpha
 
