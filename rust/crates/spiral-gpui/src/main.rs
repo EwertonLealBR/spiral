@@ -1,5 +1,6 @@
 //! SPR-2584 spike: a GPUI window with the three-zone shell, a tabs panel, and
-//! one work-item row built from real `spiral-core` state.
+//! one work-item row built from a `spiral-core` fixture (real items arrive
+//! with SPR-2591 ingest).
 //!
 //! This is deliberately a spike, not a screen: it proves the framework,
 //! the crate boundary (core stays UI-agnostic), and the token palette
@@ -30,11 +31,11 @@ struct Shell {
 
 impl Shell {
     fn new() -> Self {
-        // Real core state: an `ItemView` (the shape `spiral_core::state::fold`
-        // produces) parsed through core's own `ItemRef`, and the fleet count
-        // computed by `spiral_core::app::fleet`. Loading spans from the trace
-        // store is Phase 2's ingest ticket; this spike proves the types cross
-        // the crate boundary without the UI owning any state logic.
+        // Fixture from core types: an `ItemView` (the shape
+        // `spiral_core::state::fold` produces) parsed through core's own
+        // `ItemRef`, and the fleet count from `spiral_core::app::fleet`. Real
+        // items arrive with SPR-2591 ingest; this spike only proves the types
+        // cross the crate boundary without the UI owning state logic.
         let item = ItemView {
             item: ItemRef::parse("masoudghanbarii/spiral#131").ok(),
             state: Some(ItemState::Building),
