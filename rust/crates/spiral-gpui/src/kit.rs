@@ -2,7 +2,8 @@
 //!
 //! Colors, radii, spacing and type sizes use the generated theme. A few
 //! component geometry values are fixed constants documented in the PR
-//! (row 32, live edge 3, switch 40/23/19, switch padding 2).
+//! (row 32, row content padding 14, live edge 3, glyph slot 16, tab
+//! selection edge 3, switch 40/23/19/2, 1px hairlines).
 //! One gold element per view: `Button::primary`, `Toggle` on, or a live
 //! row's left edge — never more than one per view. A live row's glyph is
 //! neutral so the edge is its only gold.
@@ -12,8 +13,9 @@ use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
     BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, FONT_DISPLAY, FONT_MONO, FONT_UI,
-    GOLD400, HEADING_SIZE, LABEL_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM, SPACE_S1,
-    SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, WARNING,
+    GOLD400, HEADING_SIZE, LABEL_SIZE, LABEL_WEIGHT, ON_GOLD, RADIUS_LG, RADIUS_MD, RADIUS_SM,
+    SPACE_S1, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT,
+    TITLE_WEIGHT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -31,7 +33,7 @@ pub fn panel(title: Option<SharedString>, body: impl IntoElement) -> impl IntoEl
         panel = panel.child(
             div()
                 .font_family(FONT_DISPLAY)
-                .font_weight(gpui::FontWeight::BOLD)
+                .font_weight(gpui::FontWeight(TITLE_WEIGHT as f32))
                 .text_size(px(HEADING_SIZE))
                 .text_color(rgb(TEXT))
                 .child(title),
@@ -63,7 +65,7 @@ pub fn tab_card(
             .flex_row()
             .justify_between()
             .font_family(FONT_UI)
-            .font_weight(gpui::FontWeight::MEDIUM)
+            .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
             .text_size(px(CODE_SIZE))
             .text_color(rgb(TEXT))
             .child(title)
@@ -78,6 +80,7 @@ pub fn tab_card(
     if let Some(detail) = detail {
         card = card.child(
             div()
+                .font_family(FONT_UI)
                 .text_size(px(CAPTION_SIZE))
                 .text_color(rgb(TEXT_MUTED))
                 .child(detail),
@@ -130,7 +133,7 @@ pub fn work_item_row(
                     .child(
                         div()
                             .font_family(FONT_UI)
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
                             .text_size(px(CODE_SIZE))
                             .child(title),
                     )
@@ -191,7 +194,7 @@ pub fn button(label: SharedString, kind: ButtonKind) -> impl IntoElement {
         .py(px(SPACE_S2))
         .rounded(px(RADIUS_MD))
         .font_family(FONT_UI)
-        .font_weight(gpui::FontWeight::MEDIUM)
+        .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
         .text_size(px(LABEL_SIZE));
     match kind {
         ButtonKind::Primary => {
@@ -257,13 +260,14 @@ pub fn settings_row(
                 .child(
                     div()
                         .font_family(FONT_UI)
-                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .font_weight(gpui::FontWeight(LABEL_WEIGHT as f32))
                         .text_size(px(CODE_SIZE))
                         .child(label),
                 )
                 .when_some(description, |col, description| {
                     col.child(
                         div()
+                            .font_family(FONT_UI)
                             .text_size(px(CAPTION_SIZE))
                             .text_color(rgb(TEXT_MUTED))
                             .child(description),
