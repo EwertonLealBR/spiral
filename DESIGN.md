@@ -116,6 +116,8 @@ Every `ItemState` variant (`spiral-core::state`) and its color:
 | label | 12/16 | 500 | ui | Labels, badges, toggles |
 | code | 13/20 | 400 | mono | Code spans, ids, logs |
 | caption | 11/14 | 500 | ui | Captions, timestamps |
+| micro | 10/14 | 500 | ui | Shortcuts, count badges |
+| sidebarTitle | 15/20 | 700 | display | Fleet and sidebar titles |
 
 ### space, radius and control
 

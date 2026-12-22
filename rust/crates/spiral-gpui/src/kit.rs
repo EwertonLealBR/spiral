@@ -12,10 +12,10 @@ use gpui::prelude::*;
 use gpui::{div, px, rgb, SharedString};
 
 use crate::theme::{
-    ALPHA_GOLD_WASH, BODY_SIZE, BORDER, BORDER_STRONG, CODE_SIZE, CONTROL_HEIGHT_MD, FONT_DISPLAY,
-    FONT_MONO, FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE, LABEL_WEIGHT,
-    ON_GOLD, RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4, SURFACE1, SURFACE2, TEXT,
-    TEXT_MUTED, TEXT_SOFT, TITLE_WEIGHT, WARNING,
+    ALPHA_GOLD_WASH, BODY_SIZE, BORDER, BORDER_STRONG, CAPTION_SIZE, CODE_SIZE, CONTROL_HEIGHT_MD,
+    FONT_DISPLAY, FONT_MONO, FONT_UI, GOLD400, GOLD600, HEADING_SIZE, HEADING_WEIGHT, LABEL_SIZE,
+    LABEL_WEIGHT, MICRO_SIZE, ON_GOLD, RADIUS_LG, RADIUS_MD, SPACE_S2, SPACE_S3, SPACE_S4,
+    SURFACE1, SURFACE2, TEXT, TEXT_MUTED, TEXT_SOFT, TITLE_WEIGHT, WARNING,
 };
 
 /// A flat surface panel: hairline border, 12px radius, 16px padding.
@@ -312,4 +312,116 @@ pub fn composer_chip(glyph: SharedString, text: SharedString, warning: bool) -> 
         )
         .child(" ")
         .child(text)
+}
+
+/// A session tab in the vertical tabs panel (SPR-2592). The main frame uses
+/// 10×12 padding, an 8px radius, a 13px/600 title and an 11px detail row;
+/// selection is the surface2 card fill, not a gold edge.
+#[derive(Clone)]
+pub struct SessionTab {
+    pub title: SharedString,
+    pub shortcut: SharedString,
+    pub detail: Option<SharedString>,
+    pub active: bool,
+}
+
+pub fn session_tab(tab: &SessionTab) -> impl IntoElement {
+    let mut card = div()
+        .flex()
+        .flex_col()
+        .py(px(10.0))
+        .px(px(12.0))
+        .rounded(px(RADIUS_MD))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(if tab.active { SURFACE2 } else { SURFACE1 }))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .text_size(px(CODE_SIZE))
+                .font_weight(gpui::FontWeight(600.0))
+                .text_color(rgb(TEXT))
+                .child(tab.title.clone())
+                .child(
+                    div()
+                        .font_family(FONT_MONO)
+                        .font_weight(gpui::FontWeight(400.0))
+                        .text_color(rgb(TEXT_MUTED))
+                        .child(tab.shortcut.clone()),
+                ),
+        );
+    if let Some(detail) = &tab.detail {
+        card = card.child(
+            div()
+                .mt(px(2.0))
+                .text_size(px(CAPTION_SIZE))
+                .font_weight(gpui::FontWeight(400.0))
+                .text_color(rgb(TEXT_MUTED))
+                .child(detail.clone()),
+        );
+    }
+    card
+}
+
+/// One agent row in the Fleet sidebar (SPR-2592): coloured status glyph,
+/// agent name, shortcut, and a muted `stage · issue` line.
+#[derive(Clone)]
+pub struct FleetAgent {
+    pub name: SharedString,
+    pub shortcut: SharedString,
+    pub glyph: SharedString,
+    pub glyph_color: u32,
+    pub detail: SharedString,
+    pub active: bool,
+}
+
+pub fn fleet_agent_row(agent: &FleetAgent) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_col()
+        .py(px(7.0))
+        .px(px(10.0))
+        .rounded(px(RADIUS_MD));
+    if agent.active {
+        row = row.border_1().border_color(rgb(BORDER)).bg(rgb(SURFACE2));
+    }
+    row.child(
+        div()
+            .flex()
+            .flex_row()
+            .justify_between()
+            .text_size(px(CODE_SIZE))
+            .line_height(px(15.0))
+            .text_color(rgb(TEXT))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_color(rgb(agent.glyph_color))
+                            .child(agent.glyph.clone()),
+                    )
+                    .child(agent.name.clone()),
+            )
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(MICRO_SIZE))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(agent.shortcut.clone()),
+            ),
+    )
+    .child(
+        div()
+            .mt(px(2.0))
+            .text_size(px(CAPTION_SIZE))
+            .line_height(px(13.0))
+            .font_weight(gpui::FontWeight(400.0))
+            .text_color(rgb(TEXT_MUTED))
+            .child(agent.detail.clone()),
+    )
 }

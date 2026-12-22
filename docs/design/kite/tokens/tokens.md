@@ -101,7 +101,7 @@ system is corrected.
 
 List row height is 32px; panel padding 16px.
 
-## Text styles (7)
+## Text styles (9)
 
 | Style | Size / line height | Family | Weight |
 |---|---|---|---|
@@ -112,6 +112,8 @@ List row height is 32px; panel padding 16px.
 | Label | 12 / 16 | Inter | 500 |
 | Caption | 11 / 14 | Inter | 500 |
 | Code | 13 / 20 | JetBrains Mono | 400 |
+| Micro | 10 / 14 | Inter | 500 |
+| Sidebar title | 15 / 20 | Space Grotesk | 700 |
 
 ## Alpha
 

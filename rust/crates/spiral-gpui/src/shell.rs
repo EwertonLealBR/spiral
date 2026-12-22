@@ -9,12 +9,14 @@
 use std::process::Command;
 
 use gpui::prelude::*;
-use gpui::{div, px, rgb};
+use gpui::{div, px, rgb, SharedString};
 
+use crate::kit::{fleet_agent_row, session_tab, FleetAgent, SessionTab};
 use crate::theme::{
-    BORDER, CHROME_CLOSE, CHROME_MINIMIZE, CHROME_ZOOM, CODE_SIZE, ERROR, FONT_UI, GROUND,
-    LABEL_SIZE, RADIUS_MD, SPACE_S2, SPACE_S4, SUCCESS, SURFACE1, SURFACE2, TEXT, TEXT_MUTED,
-    TEXT_SOFT, TITLE_WEIGHT,
+    BORDER, BORDER_STRONG, CAPTION_SIZE, CHROME_CLOSE, CHROME_MINIMIZE, CHROME_ZOOM, CODE_SIZE,
+    ERROR, FONT_MONO, FONT_UI, GROUND, LABEL_SIZE, MICRO_SIZE, RADIUS_MD, SIDEBAR_TITLE_SIZE,
+    SPACE_S2, SPACE_S4, SUCCESS, SURFACE1, SURFACE2, SURFACE3, TEXT, TEXT_MUTED, TEXT_SOFT,
+    TITLE_WEIGHT,
 };
 
 const MENUS: [&str; 9] = [
@@ -123,6 +125,19 @@ pub fn working_tree_diff() -> Option<TitleBarStatus> {
     Some(TitleBarStatus::Diff { added, removed })
 }
 
+/// The current branch, shown under the active session tab.
+pub fn current_branch() -> Option<SharedString> {
+    let output = Command::new("git")
+        .args(["branch", "--show-current"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!branch.is_empty()).then(|| branch.into())
+}
+
 /// Sum `--numstat` rows. Binary rows use `-`, which counts as zero lines.
 fn parse_numstat(text: &str) -> (u32, u32) {
     let mut added = 0u32;
@@ -138,6 +153,248 @@ fn parse_numstat(text: &str) -> (u32, u32) {
     (added, removed)
 }
 
+/// Vertical session tabs panel (SPR-2592): 240px, 12px padding, 8px gap.
+/// `session` is the active conversation; `settings` is the Settings card
+/// under its own quiet group label.
+pub fn tabs_panel(session: &SessionTab, settings: &SessionTab) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(SPACE_S2))
+        .w(px(240.0))
+        .h_full()
+        .p(px(12.0))
+        .flex_shrink_0()
+        .border_r_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(SURFACE1))
+        .child(
+            div()
+                .py(px(4.0))
+                .px(px(2.0))
+                .text_size(px(LABEL_SIZE))
+                .text_color(rgb(TEXT_MUTED))
+                .child("Search tabs… ＋"),
+        )
+        .child(session_tab(session))
+        .child(
+            div()
+                .mt(px(8.0))
+                .text_size(px(CAPTION_SIZE))
+                .line_height(px(14.0))
+                .text_color(rgb(TEXT_MUTED))
+                .child("Settings"),
+        )
+        .child(session_tab(settings))
+}
+
+/// Fleet sidebar (SPR-2592): 260px, agent rows with glyph + label status,
+/// and the two-line stream/stage footer from the Fleet frame.
+pub fn fleet_sidebar(
+    agents: &[FleetAgent],
+    active: usize,
+    building: u32,
+    verifying: u32,
+    queued: u32,
+) -> impl IntoElement {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w(px(260.0))
+        .h_full()
+        .py(px(14.0))
+        .px(px(12.0))
+        .flex_shrink_0()
+        .border_r_1()
+        .border_color(rgb(BORDER))
+        .bg(rgb(SURFACE1))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .justify_between()
+                .items_center()
+                .pt(px(2.0))
+                .pb(px(8.0))
+                .px(px(4.0))
+                .child(
+                    div()
+                        .font_family(crate::theme::FONT_DISPLAY)
+                        .font_weight(gpui::FontWeight(TITLE_WEIGHT as f32))
+                        .text_size(px(SIDEBAR_TITLE_SIZE))
+                        .child("Fleet"),
+                )
+                .child(
+                    div()
+                        .py(px(2.0))
+                        .px(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(SURFACE3))
+                        .text_size(px(MICRO_SIZE))
+                        .font_weight(gpui::FontWeight(700.0))
+                        .text_color(rgb(TEXT_SOFT))
+                        .child(format!("{} agents", agents.len())),
+                ),
+        )
+        .child(
+            div()
+                .mt(px(8.0))
+                .py(px(8.0))
+                .px(px(12.0))
+                .rounded(px(RADIUS_MD))
+                .border_1()
+                .border_color(rgb(BORDER_STRONG))
+                .bg(rgb(SURFACE2))
+                .font_family(FONT_MONO)
+                .text_size(px(LABEL_SIZE))
+                .line_height(px(12.0))
+                .text_color(rgb(TEXT_MUTED))
+                .child("⌕ Search agents…"),
+        );
+    for (index, agent) in agents.iter().enumerate() {
+        let mut row = agent.clone();
+        row.active = index == active;
+        list = list.child(fleet_agent_row(&row));
+    }
+    list.child(
+        div()
+            .flex()
+            .flex_col()
+            .mt_auto()
+            .pt(px(10.0))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .text_size(px(CAPTION_SIZE))
+            .text_color(rgb(TEXT_SOFT))
+            .line_height(px(19.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(4.0))
+                    .child(div().text_color(rgb(SUCCESS)).child("●"))
+                    .child("stream healthy · ingest 2s ago"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .child(div().text_color(rgb(crate::theme::GOLD400)).child("●"))
+                    .child(format!(" {building} building · "))
+                    .child(div().text_color(rgb(crate::theme::INFO)).child("●"))
+                    .child(format!(" {verifying} verifying · ○ {queued} queued")),
+            ),
+    )
+}
+
+/// Snapshot subjects for the two panels (evidence against their frames).
+pub struct TabsPanelPreview;
+
+impl Render for TabsPanelPreview {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        let session = SessionTab {
+            title: "● New agent conversation".into(),
+            shortcut: "⌘1".into(),
+            detail: Some("⎇ master".into()),
+            active: true,
+        };
+        let settings = SessionTab {
+            title: "⚙ Settings".into(),
+            shortcut: "⌘2".into(),
+            detail: None,
+            active: false,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(GROUND))
+            .child(title_bar(Some(TitleBarStatus::Diff {
+                added: 996,
+                removed: 104,
+            })))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(tabs_panel(&session, &settings)),
+            )
+    }
+}
+
+pub struct FleetSidebarPreview;
+
+impl Render for FleetSidebarPreview {
+    fn render(
+        &mut self,
+        _window: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
+        let agents = vec![
+            FleetAgent {
+                name: "claude-opus".into(),
+                shortcut: "⌘1".into(),
+                glyph: "●".into(),
+                glyph_color: crate::theme::GOLD400,
+                detail: "building · spiral#131".into(),
+                active: true,
+            },
+            FleetAgent {
+                name: "codex".into(),
+                shortcut: "⌘2".into(),
+                glyph: "●".into(),
+                glyph_color: crate::theme::INFO,
+                detail: "verifying · spiral#140".into(),
+                active: false,
+            },
+            FleetAgent {
+                name: "opencode-glm".into(),
+                shortcut: "⌘3".into(),
+                glyph: "○".into(),
+                glyph_color: TEXT_MUTED,
+                detail: "queued · spiral#122".into(),
+                active: false,
+            },
+            FleetAgent {
+                name: "deepseek-flash".into(),
+                shortcut: "⌘4".into(),
+                glyph: "✓".into(),
+                glyph_color: SUCCESS,
+                detail: "merged · spiral#118".into(),
+                active: false,
+            },
+            FleetAgent {
+                name: "claude-sonnet".into(),
+                shortcut: "⌘5".into(),
+                glyph: "⚡".into(),
+                glyph_color: crate::theme::WARNING,
+                detail: "parked · spiral#115".into(),
+                active: false,
+            },
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(GROUND))
+            .child(title_bar(Some(TitleBarStatus::Stream)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(fleet_sidebar(&agents, 0, 1, 1, 1)),
+            )
+    }
+}
 /// Snapshot subject: one title-bar state at the top of the window.
 pub struct TitleBarPreview {
     pub status: Option<TitleBarStatus>,

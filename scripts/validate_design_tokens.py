@@ -50,6 +50,8 @@ EXPECTED = {
         "label": {"size": 12, "line": 16, "weight": 500, "family": "ui"},
         "code": {"size": 13, "line": 20, "weight": 400, "family": "mono"},
         "caption": {"size": 11, "line": 14, "weight": 500, "family": "ui"},
+        "micro": {"size": 10, "line": 14, "weight": 500, "family": "ui"},
+        "sidebarTitle": {"size": 15, "line": 20, "weight": 700, "family": "display"},
     },
     "space": {"s1": 4, "s2": 8, "s3": 12, "s4": 16, "s5": 24, "s6": 32, "s7": 48},
     "radius": {"sm": 4, "md": 8, "lg": 12, "xl": 16},
