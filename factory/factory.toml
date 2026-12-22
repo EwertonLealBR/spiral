@@ -1005,11 +1005,23 @@ reviewers = []
 # handler and the pure graph module are panicking-call-free), captured
 # with `verify quality capture --root .. --allow-raise`; every other
 # limit is untouched.
+# issue #1699: the ratchet moves for the environment-eligibility spans
+# (docs/features/1699-environment-eligibility-and-fallback-visibility.md): the eligibility
+# regression tests add 15 panicking calls (record round-trip
+# assertions and constructors only — the endpoint handler serialises
+# folded records, no unwrap/expect; the pure module itself is
+# panicking-call-free outside its tests), captured with
+# `verify quality capture --root .. --allow-raise`; every other limit
+# is untouched.
+
 [quality_budget]
 [[quality_budget.metrics]]
 name = "lint_suppressions"
 limit = 64
-since = "2026-12-22T00:07:30Z"
+since = "2026-12-22T07:17:15Z"
+# Ratchet (#1699): panicking_calls 5991 -> 6006 for the eligibility
+# regression tests' round-trip assertions and constructors; every other
+# limit is untouched.
 # Ratchet (#1775): panicking_calls 5964 -> 5983 for the commit-graph
 # route's contract regressions and fixtures; every other limit is
 # untouched.
@@ -1018,16 +1030,16 @@ since = "2026-12-22T00:07:30Z"
 # other limit is untouched.
 [[quality_budget.metrics]]
 name = "panicking_calls"
-limit = 5988
-since = "2026-12-22T05:00:00Z"
+limit = 6006
+since = "2026-12-22T07:17:15Z"
 [[quality_budget.metrics]]
 name = "todo_marks"
 limit = 8
-since = "2026-12-22T00:07:30Z"
+since = "2026-12-22T07:17:15Z"
 [[quality_budget.metrics]]
 name = "unsafe_blocks"
 limit = 16
-since = "2026-12-22T00:07:30Z"
+since = "2026-12-22T07:17:15Z"
 [confidence_gate]
 mode = "shadow"
 [flags]
