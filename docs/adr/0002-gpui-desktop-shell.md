@@ -71,7 +71,7 @@ macOS. CI runs the GPUI checks as a second cargo invocation.
 
 | Crates | Allowed direct third-party dependencies |
 |---|---|
-| `spiral-gpui` | `gpui = "=0.3.0"`, `gpui_platform = "=0.3.0"`, `gpui-component = "=1.1.0"` (wrapped behind our kit; screens never import it), `serde`, `serde_json`, `toml` |
+| `spiral-gpui` | `gpui = "=0.3.0"`, `gpui_platform = "=0.3.0"`, `gpui-component = "=1.1.0"` (wrapped behind our kit; screens never import it; gpui/gpui_platform features `test-support` and `font-kit` are enabled for the headless snapshot), `image = "=0.25.10"` (snapshot tooling only), `serde`, `serde_json`, `toml` |
 | `spiral-app` (transitional) | `serde`, `serde_json`, `toml`, `eframe = "=0.38.0"`, `egui = "=0.38.0"`, dev-only `egui_kittest = "=0.38.0"` |
 | `spiral-core`, `spiral-store`, `spiral-exec`, `spiral-cli` | unchanged: `serde`, `serde_json`, `toml` |
 
