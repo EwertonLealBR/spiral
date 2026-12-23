@@ -8,21 +8,27 @@
 
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
-    Window, WindowBounds, WindowOptions,
+    Task, Window, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use spiral_core::state::fold_batch;
 use spiral_gpui::shell::{
-    command_palette, fleet_sidebar, inspector, palette_entries, title_bar, work_items_panel,
-    working_tree_diff, PaletteAction, PaletteCommand, TitleBarStatus, WorkItemRow,
+    command_palette, fleet_agents, fleet_counts, fleet_sidebar, inspector, palette_entries,
+    title_bar, work_items_panel, PaletteAction, PaletteCommand, TitleBarStatus, WorkItemRow,
 };
+use std::time::{Duration, Instant};
+
+use spiral_store::trace::{spiral_home, TraceStore};
 
 use spiral_gpui::theme::{
     ALPHA_GOLD_FOCUS_RING, BODY_SIZE, BORDER, FONT_MONO, FONT_UI, GOLD400, GROUND, ON_GOLD, TEXT,
 };
 
 struct Shell {
-    status: Option<TitleBarStatus>,
+    healthy: bool,
+    last_ingest: Option<Instant>,
     items: Vec<WorkItemRow>,
+    _ingest_task: Option<Task<()>>,
     fleet_focus: FocusHandle,
     work_focus: FocusHandle,
     inspector_focus: FocusHandle,
@@ -34,12 +40,44 @@ struct Shell {
 }
 
 impl Shell {
-    fn new(status: Option<TitleBarStatus>, cx: &mut Context<Self>) -> Self {
-        // No item arrives until the trace ingest lands (SPR-2595); the
-        // layout renders its empty Fleet and Work items zones honestly.
+    fn new(cx: &mut Context<Self>) -> Self {
+        // The trace store is read-only here: the engine is the only writer.
+        let task = cx.spawn(async move |this, cx| loop {
+            let read = cx
+                .background_executor()
+                .spawn(async { read_ingest() })
+                .await;
+            this.update(cx, |this, cx| {
+                match read {
+                    Some((views, at)) => {
+                        this.healthy = true;
+                        this.last_ingest = Some(at);
+                        this.items = views
+                            .into_iter()
+                            .map(|view| WorkItemRow {
+                                title: view
+                                    .item
+                                    .as_ref()
+                                    .map(|item| format!("Work item #{}", item.issue))
+                                    .unwrap_or_else(|| "Work item".into())
+                                    .into(),
+                                view,
+                                elapsed: None,
+                            })
+                            .collect();
+                    }
+                    None => this.healthy = false,
+                }
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+        });
         Self {
-            status,
+            healthy: false,
+            last_ingest: None,
             items: Vec::new(),
+            _ingest_task: Some(task),
             fleet_focus: cx.focus_handle().tab_stop(true).tab_index(0),
             work_focus: cx.focus_handle().tab_stop(true).tab_index(1),
             inspector_focus: cx.focus_handle().tab_stop(true).tab_index(2),
@@ -61,12 +99,29 @@ fn palette_actions(query: &str, has_inspector: bool) -> Vec<PaletteAction> {
         .collect()
 }
 
+/// One read-only snapshot of the trace store, folded into item views.
+fn read_ingest_from(
+    home: std::path::PathBuf,
+) -> Option<(Vec<spiral_core::state::ItemView>, Instant)> {
+    let store = TraceStore::open(home).ok()?;
+    let batch = store.read_all_items().ok()?;
+    let (spans, _) = batch.into_spans();
+    let views = fold_batch(&spans).into_values().collect();
+    Some((views, Instant::now()))
+}
+
+fn read_ingest() -> Option<(Vec<spiral_core::state::ItemView>, Instant)> {
+    read_ingest_from(spiral_home())
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.focused_once {
             window.focus(&self.root_focus, cx);
             self.focused_once = true;
         }
+        let agents = fleet_agents(&self.items);
+        let (building, verifying, queued) = fleet_counts(&self.items);
         let fleet_focused = self.fleet_focus.is_focused(window);
         let work_focused = self.work_focus.is_focused(window);
         let inspector_focused = self.inspector_focus.is_focused(window);
@@ -77,7 +132,10 @@ impl Render for Shell {
             .bg(rgb(GROUND))
             .text_color(rgb(TEXT))
             .track_focus(&self.root_focus)
-            .child(title_bar(self.status.clone()))
+            .child(title_bar(Some(TitleBarStatus::Stream {
+                healthy: self.healthy,
+                last_ingest: self.last_ingest.map(|at| at.elapsed().as_secs()),
+            })))
             .child(
                 div()
                     .flex()
@@ -95,7 +153,7 @@ impl Render for Shell {
                                     window.focus(&this.fleet_focus, cx)
                                 }),
                             )
-                            .child(fleet_sidebar(&[], 0, 0, 0, 0))
+                            .child(fleet_sidebar(&agents, 0, building, verifying, queued))
                             .when(fleet_focused, |zone| zone.child(focus_ring())),
                     )
                     .child(
@@ -247,7 +305,6 @@ fn focus_ring() -> impl IntoElement {
 fn main() {
     // Read the working tree before the window opens: the bar shows this
     // repository's real counts, and the UI thread never runs git.
-    let status = working_tree_diff();
     application().run(move |cx: &mut App| {
         spiral_gpui::fonts::load(cx);
         gpui_component::init(cx);
@@ -268,9 +325,46 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| Shell::new(status, cx)),
+            |_, cx| cx.new(Shell::new),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_ingest_from;
+    use spiral_core::span::{span_id, ItemRef, Span, Stage};
+    use spiral_store::trace::TraceStore;
+
+    #[test]
+    fn ingest_reads_the_store_and_folds_an_item() {
+        let dir = std::env::temp_dir().join(format!("spiral-ingest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = TraceStore::open(&dir);
+        assert!(store.is_ok(), "store opens: {store:?}");
+        let Ok(store) = store else { return };
+        let item = ItemRef::parse("masoudghanbarii/spiral#1");
+        assert!(item.is_ok(), "item parses: {item:?}");
+        let Ok(item) = item else { return };
+        let span = Span::new(
+            span_id("test", "ingest"),
+            "2026-12-23T00:00:00Z".to_string(),
+            Some(item),
+            Some(1),
+            Stage::Run,
+            "run_started".to_string(),
+            "spiral".to_string(),
+            "1e2f3a4b5c6d".to_string(),
+            Default::default(),
+        );
+        assert!(store.append(&span).is_ok(), "span appends");
+        let read = read_ingest_from(dir.clone());
+        assert!(read.is_some(), "ingest reads");
+        let Some((views, _)) = read else { return };
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].item.as_ref().map(|item| item.issue), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

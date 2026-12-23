@@ -30,8 +30,11 @@ const MENUS: [&str; 9] = [
 pub enum TitleBarStatus {
     /// Working-tree changes: additions in success, deletions in error.
     Diff { added: u32, removed: u32 },
-    /// Background ingest health, exactly as the Fleet frame draws it.
-    Stream,
+    /// Background ingest health and the age of the last successful read.
+    Stream {
+        healthy: bool,
+        last_ingest: Option<u64>,
+    },
 }
 
 /// Window title bar: traffic lights, menus, centered global search, status.
@@ -107,7 +110,25 @@ fn status_slot(status: TitleBarStatus) -> impl IntoElement {
             .text_color(rgb(TEXT_SOFT))
             .child(div().text_color(rgb(SUCCESS)).child(format!("+{added}")))
             .child(div().text_color(rgb(ERROR)).child(format!("-{removed}"))),
-        TitleBarStatus::Stream => slot.text_color(rgb(SUCCESS)).child("● stream healthy"),
+        TitleBarStatus::Stream {
+            healthy,
+            last_ingest,
+        } => {
+            let (label, color) = if healthy {
+                ("● stream healthy", SUCCESS)
+            } else {
+                ("● stream offline", ERROR)
+            };
+            let slot = slot.text_color(rgb(color)).child(label);
+            match last_ingest {
+                Some(seconds) => slot.child(
+                    div()
+                        .text_color(rgb(TEXT_SOFT))
+                        .child(format!("· ingest {seconds}s ago")),
+                ),
+                None => slot,
+            }
+        }
     }
 }
 
@@ -388,7 +409,10 @@ impl Render for FleetSidebarPreview {
             .flex_col()
             .size_full()
             .bg(rgb(GROUND))
-            .child(title_bar(Some(TitleBarStatus::Stream)))
+            .child(title_bar(Some(TitleBarStatus::Stream {
+                healthy: true,
+                last_ingest: Some(2),
+            })))
             .child(
                 div()
                     .flex()
@@ -853,7 +877,10 @@ impl Render for ThreeZonePreview {
             .flex_col()
             .size_full()
             .bg(rgb(GROUND))
-            .child(title_bar(Some(TitleBarStatus::Stream)))
+            .child(title_bar(Some(TitleBarStatus::Stream {
+                healthy: true,
+                last_ingest: Some(2),
+            })))
             .child(
                 div()
                     .flex()
@@ -1018,6 +1045,52 @@ impl Render for PalettePreview {
             .child(title_bar(None))
             .child(command_palette("", 0, &commands))
     }
+}
+
+/// Fleet rows from the ingested work items: one row per item, named by its
+/// agent where the trace carries one. A missing agent stays "unassigned"
+/// rather than inventing a name.
+pub fn fleet_agents(rows: &[WorkItemRow]) -> Vec<FleetAgent> {
+    rows.iter()
+        .map(|row| {
+            let (glyph, label, color) = state_parts(row.view.state);
+            let issue = row
+                .view
+                .item
+                .as_ref()
+                .map(|item| format!("{}#{}", item.repo, item.issue))
+                .unwrap_or_else(|| "—".into());
+            FleetAgent {
+                name: row
+                    .view
+                    .agent
+                    .clone()
+                    .unwrap_or_else(|| "unassigned".into())
+                    .into(),
+                shortcut: "".into(),
+                glyph: glyph.into(),
+                glyph_color: color,
+                detail: format!("{label} · {issue}").into(),
+                active: false,
+            }
+        })
+        .collect()
+}
+
+/// Building / verifying / queued counts for the Fleet footer.
+pub fn fleet_counts(rows: &[WorkItemRow]) -> (u32, u32, u32) {
+    let mut building = 0;
+    let mut verifying = 0;
+    let mut queued = 0;
+    for row in rows {
+        match row.view.state {
+            Some(ItemState::Building) => building += 1,
+            Some(ItemState::Verifying) => verifying += 1,
+            Some(ItemState::Queued) => queued += 1,
+            _ => {}
+        }
+    }
+    (building, verifying, queued)
 }
 
 #[cfg(test)]
