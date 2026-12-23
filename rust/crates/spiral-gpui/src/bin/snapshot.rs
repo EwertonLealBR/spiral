@@ -99,7 +99,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         Subject::StreamBar => {
             let handle = cx.open_window(size(px(1440.0), px(900.0)), |_, cx| {
-                cx.new(|_| TitleBarPreview::new(TitleBarStatus::Stream))
+                cx.new(|_| {
+                    TitleBarPreview::new(TitleBarStatus::Stream {
+                        healthy: true,
+                        last_ingest: Some(2),
+                    })
+                })
             })?;
             cx.run_until_parked();
             cx.capture_screenshot(handle.into())?
