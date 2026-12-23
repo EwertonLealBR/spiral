@@ -27,7 +27,7 @@ const MENUS: [&str; 9] = [
 pub enum TitleBarStatus {
     /// Working-tree changes: additions in success, deletions in error.
     Diff { added: u32, removed: u32 },
-    /// Background ingest health and the age of the last successful read.
+    /// Background ingest health and the age of the newest ingested span.
     Stream {
         healthy: bool,
         last_ingest: Option<u64>,
@@ -774,8 +774,7 @@ pub fn inspector(row: &WorkItemRow) -> impl IntoElement {
 }
 
 /// Snapshot subject: the Fleet / Work items / Inspector layout with the
-/// frame's eight work items and five agents. This mirrors the running shell;
-/// the app fills both lists from state once ingest lands (SPR-2595).
+/// frame's eight work items and five agents.
 pub struct ThreeZonePreview;
 
 impl Render for ThreeZonePreview {
@@ -1053,12 +1052,11 @@ impl Render for PalettePreview {
     }
 }
 
-/// Fleet rows from the ingested work items: one row per item, named by its
-/// agent where the trace carries one. A missing agent stays "unassigned"
-/// rather than inventing a name.
+/// Fleet rows from the ingested work items, one per `ItemView.agent`. The
+/// row shows that agent's newest item by trace timestamp; extra items are
+/// counted in the detail. A missing agent stays "unassigned".
 pub fn fleet_agents(rows: &[WorkItemRow]) -> Vec<FleetAgent> {
-    let mut by_agent: BTreeMap<String, (FleetAgent, usize)> = BTreeMap::new();
-    for row in rows {
+    fn agent_for(row: &WorkItemRow) -> FleetAgent {
         let (glyph, label, color) = state_parts(row.view.state);
         let issue = row
             .view
@@ -1066,31 +1064,48 @@ pub fn fleet_agents(rows: &[WorkItemRow]) -> Vec<FleetAgent> {
             .as_ref()
             .map(|item| format!("{}#{}", item.repo, item.issue))
             .unwrap_or_else(|| "—".into());
+        FleetAgent {
+            name: row
+                .view
+                .agent
+                .clone()
+                .unwrap_or_else(|| "unassigned".into())
+                .into(),
+            shortcut: "".into(),
+            glyph: glyph.into(),
+            glyph_color: color,
+            detail: format!("{label} · {issue}").into(),
+            active: false,
+        }
+    }
+
+    type Key = Option<(u64, u64, u64, u64, u64, u64, u64)>;
+    let mut by_agent: BTreeMap<String, (FleetAgent, usize, Key)> = BTreeMap::new();
+    for row in rows {
         let name = row
             .view
             .agent
             .clone()
             .unwrap_or_else(|| "unassigned".into());
+        let key = row
+            .view
+            .last_ts
+            .as_deref()
+            .and_then(spiral_core::span::ts_key);
         by_agent
-            .entry(name.clone())
-            .or_insert_with(|| {
-                (
-                    FleetAgent {
-                        name: name.into(),
-                        shortcut: "".into(),
-                        glyph: glyph.into(),
-                        glyph_color: color,
-                        detail: format!("{label} · {issue}").into(),
-                        active: false,
-                    },
-                    0,
-                )
+            .entry(name)
+            .and_modify(|(agent, count, newest)| {
+                *count += 1;
+                if key > *newest {
+                    *agent = agent_for(row);
+                    *newest = key;
+                }
             })
-            .1 += 1;
+            .or_insert_with(|| (agent_for(row), 1, key));
     }
     by_agent
         .into_values()
-        .map(|(mut agent, count)| {
+        .map(|(mut agent, count, _)| {
             if count > 1 {
                 agent.detail = format!("{} · {count} items", agent.detail).into();
             }
@@ -1145,5 +1160,31 @@ mod tests {
         assert_eq!(super::matching_commands(&commands, "").len(), 2);
         assert_eq!(super::matching_commands(&commands, "FLEET").len(), 1);
         assert_eq!(super::matching_commands(&commands, "zzz").len(), 0);
+    }
+
+    #[test]
+    fn fleet_groups_by_agent_and_shows_the_newest_item() {
+        use spiral_core::span::ItemRef;
+        use spiral_core::state::{ItemState, ItemView};
+        let row = |issue: u64, state: ItemState, ts: &str| super::WorkItemRow {
+            view: ItemView {
+                item: ItemRef::parse(&format!("o/r#{issue}")).ok(),
+                state: Some(state),
+                agent: Some("claude-opus".into()),
+                last_ts: Some(ts.into()),
+                ..Default::default()
+            },
+            title: format!("item {issue}").into(),
+            elapsed: None,
+        };
+        let rows = [
+            row(10, ItemState::Merged, "2026-12-23T01:00:00Z"),
+            row(11, ItemState::Building, "2026-12-23T02:00:00Z"),
+        ];
+        let agents = super::fleet_agents(&rows);
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].glyph.as_ref(), "●");
+        assert!(agents[0].detail.contains("building"));
+        assert!(agents[0].detail.contains("2 items"));
     }
 }
