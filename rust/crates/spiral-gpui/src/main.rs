@@ -1,10 +1,5 @@
-//! SPR-2584 spike: a GPUI window with the three-zone shell, a tabs panel, and
-//! one work-item row built from a `spiral-core` fixture (real items arrive
-//! with SPR-2591 ingest).
-//!
-//! This is deliberately a spike, not a screen: it proves the framework,
-//! the crate boundary (core stays UI-agnostic), and the token palette
-//! before Phase 1 builds the kit and gallery.
+//! The Spiral GPUI shell: title bar, Fleet / Work items / Inspector, the
+//! command palette, and a read-only background ingest of the trace store.
 
 use gpui::{
     div, prelude::*, px, rgb, size, App, Bounds, Context, FocusHandle, KeyDownEvent, MouseButton,
@@ -16,17 +11,17 @@ use spiral_gpui::shell::{
     command_palette, fleet_agents, fleet_counts, fleet_sidebar, inspector, palette_entries,
     title_bar, work_items_panel, PaletteAction, PaletteCommand, TitleBarStatus, WorkItemRow,
 };
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
-use spiral_store::trace::{spiral_home, TraceStore};
+use spiral_store::trace::spiral_home;
 
 use spiral_gpui::theme::{
     ALPHA_GOLD_FOCUS_RING, BODY_SIZE, BORDER, FONT_MONO, FONT_UI, GOLD400, GROUND, ON_GOLD, TEXT,
 };
 
 struct Shell {
-    healthy: bool,
-    last_ingest: Option<Instant>,
+    healthy: Option<bool>,
+    last_ingest: Option<String>,
     items: Vec<WorkItemRow>,
     _ingest_task: Option<Task<()>>,
     fleet_focus: FocusHandle,
@@ -49,9 +44,9 @@ impl Shell {
                 .await;
             this.update(cx, |this, cx| {
                 match read {
-                    Some((views, at)) => {
-                        this.healthy = true;
-                        this.last_ingest = Some(at);
+                    Some((views, last)) => {
+                        this.healthy = Some(true);
+                        this.last_ingest = last;
                         this.items = views
                             .into_iter()
                             .map(|view| WorkItemRow {
@@ -66,7 +61,7 @@ impl Shell {
                             })
                             .collect();
                     }
-                    None => this.healthy = false,
+                    None => this.healthy = Some(false),
                 }
                 cx.notify();
             })
@@ -74,7 +69,7 @@ impl Shell {
             cx.background_executor().timer(Duration::from_secs(2)).await;
         });
         Self {
-            healthy: false,
+            healthy: None,
             last_ingest: None,
             items: Vec::new(),
             _ingest_task: Some(task),
@@ -100,18 +95,49 @@ fn palette_actions(query: &str, has_inspector: bool) -> Vec<PaletteAction> {
 }
 
 /// One read-only snapshot of the trace store, folded into item views.
+/// The reader creates nothing; a missing store is offline, not an empty
+/// healthy stream. The newest span timestamp is the last ingest time.
 fn read_ingest_from(
     home: std::path::PathBuf,
-) -> Option<(Vec<spiral_core::state::ItemView>, Instant)> {
-    let store = TraceStore::open(home).ok()?;
-    let batch = store.read_all_items().ok()?;
+) -> Option<(Vec<spiral_core::state::ItemView>, Option<String>)> {
+    if !home.join("traces").is_dir() {
+        return None;
+    }
+    let reader = spiral_store::trace::TraceStoreReader::open(home);
+    let batch = reader.read_all_items().ok()?;
     let (spans, _) = batch.into_spans();
-    let views = fold_batch(&spans).into_values().collect();
-    Some((views, Instant::now()))
+    let views: Vec<_> = fold_batch(&spans).into_values().collect();
+    let last = views.iter().filter_map(|view| view.last_ts.clone()).max();
+    Some((views, last))
 }
 
-fn read_ingest() -> Option<(Vec<spiral_core::state::ItemView>, Instant)> {
+fn read_ingest() -> Option<(Vec<spiral_core::state::ItemView>, Option<String>)> {
     read_ingest_from(spiral_home())
+}
+
+/// Age in seconds of an RFC 3339 UTC timestamp (`2026-12-23T00:00:00Z`).
+fn ingest_age_secs(ts: &str, now: SystemTime) -> Option<u64> {
+    let bytes = ts.as_bytes();
+    if bytes.len() != 20 || bytes[4] != b'-' || bytes[10] != b'T' || bytes[19] != b'Z' {
+        return None;
+    }
+    let num = |from: usize, to: usize| ts.get(from..to)?.parse::<i64>().ok();
+    let (year, month, day) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hour, minute, second) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    let days = days_from_civil(year, month, day);
+    let stamp = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() as i64;
+    Some(now.saturating_sub(stamp).max(0) as u64)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 impl Render for Shell {
@@ -132,9 +158,14 @@ impl Render for Shell {
             .bg(rgb(GROUND))
             .text_color(rgb(TEXT))
             .track_focus(&self.root_focus)
-            .child(title_bar(Some(TitleBarStatus::Stream {
-                healthy: self.healthy,
-                last_ingest: self.last_ingest.map(|at| at.elapsed().as_secs()),
+            .child(title_bar(self.healthy.map(|healthy| {
+                TitleBarStatus::Stream {
+                    healthy,
+                    last_ingest: self
+                        .last_ingest
+                        .as_deref()
+                        .and_then(|ts| ingest_age_secs(ts, SystemTime::now())),
+                }
             })))
             .child(
                 div()
@@ -153,7 +184,17 @@ impl Render for Shell {
                                     window.focus(&this.fleet_focus, cx)
                                 }),
                             )
-                            .child(fleet_sidebar(&agents, 0, building, verifying, queued))
+                            .child(fleet_sidebar(
+                                &agents,
+                                0,
+                                building,
+                                verifying,
+                                queued,
+                                self.healthy,
+                                self.last_ingest
+                                    .as_deref()
+                                    .and_then(|ts| ingest_age_secs(ts, SystemTime::now())),
+                            ))
                             .when(fleet_focused, |zone| zone.child(focus_ring())),
                     )
                     .child(
@@ -366,5 +407,23 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].item.as_ref().map(|item| item.issue), Some(1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_store_is_offline_not_empty_healthy() {
+        let dir =
+            std::env::temp_dir().join(format!("spiral-ingest-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(read_ingest_from(dir).is_none());
+    }
+
+    #[test]
+    fn ingest_age_reads_rfc3339_utc() {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(20);
+        assert_eq!(
+            super::ingest_age_secs("1970-01-01T00:00:10Z", now),
+            Some(10)
+        );
+        assert_eq!(super::ingest_age_secs("not a timestamp", now), None);
     }
 }

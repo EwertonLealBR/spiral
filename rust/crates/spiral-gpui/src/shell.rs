@@ -1,11 +1,8 @@
-//! Shell chrome shared by every screen (SPR-2591).
-//!
-//! The title bar is the only copy of the window chrome in the app; screens
-//! choose what the right-hand status slot shows. Main frames show the
-//! working-tree diff (`+996 -104`); Fleet frames show stream health. The
-//! Fleet footer carries the "ingest 2s ago" line (SPR-2592); the title bar
-//! only carries the frame's `● stream healthy`.
+//! Shell chrome shared by every screen: the title bar (with its diff or
+//! stream-health slot), the vertical tabs panel, the Fleet sidebar, the work
+//! items and Inspector zones, and the command palette.
 
+use std::collections::BTreeMap;
 use std::process::Command;
 
 use spiral_core::state::{ItemState, ItemView};
@@ -219,6 +216,8 @@ pub fn fleet_sidebar(
     building: u32,
     verifying: u32,
     queued: u32,
+    healthy: Option<bool>,
+    ingest_age: Option<u64>,
 ) -> impl IntoElement {
     let mut list = div()
         .flex()
@@ -293,14 +292,21 @@ pub fn fleet_sidebar(
                 .text_size(px(CAPTION_SIZE))
                 .text_color(rgb(TEXT_SOFT))
                 .line_height(px(19.0))
-                .child(
+                .child({
+                    let (label, color) = match healthy {
+                        Some(true) => ("● stream healthy", SUCCESS),
+                        Some(false) => ("● stream offline", ERROR),
+                        None => ("○ stream unknown", TEXT_MUTED),
+                    };
                     div()
                         .flex()
                         .flex_row()
                         .gap(px(4.0))
-                        .child(div().text_color(rgb(SUCCESS)).child("●"))
-                        .child("stream healthy · ingest 2s ago"),
-                )
+                        .child(div().text_color(rgb(color)).child(label))
+                        .when_some(ingest_age, |line, age| {
+                            line.child(format!("· ingest {age}s ago"))
+                        })
+                })
                 .child(
                     div()
                         .flex()
@@ -419,7 +425,7 @@ impl Render for FleetSidebarPreview {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(fleet_sidebar(&agents, 0, 1, 1, 1)),
+                    .child(fleet_sidebar(&agents, 0, 1, 1, 1, Some(true), Some(2))),
             )
     }
 }
@@ -887,7 +893,7 @@ impl Render for ThreeZonePreview {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
-                    .child(fleet_sidebar(&agents, 0, 1, 1, 1))
+                    .child(fleet_sidebar(&agents, 0, 1, 1, 1, Some(true), Some(2)))
                     .child(work_items_panel(&rows, 1))
                     .child(inspector(&rows[1])),
             )
@@ -1051,28 +1057,44 @@ impl Render for PalettePreview {
 /// agent where the trace carries one. A missing agent stays "unassigned"
 /// rather than inventing a name.
 pub fn fleet_agents(rows: &[WorkItemRow]) -> Vec<FleetAgent> {
-    rows.iter()
-        .map(|row| {
-            let (glyph, label, color) = state_parts(row.view.state);
-            let issue = row
-                .view
-                .item
-                .as_ref()
-                .map(|item| format!("{}#{}", item.repo, item.issue))
-                .unwrap_or_else(|| "—".into());
-            FleetAgent {
-                name: row
-                    .view
-                    .agent
-                    .clone()
-                    .unwrap_or_else(|| "unassigned".into())
-                    .into(),
-                shortcut: "".into(),
-                glyph: glyph.into(),
-                glyph_color: color,
-                detail: format!("{label} · {issue}").into(),
-                active: false,
+    let mut by_agent: BTreeMap<String, (FleetAgent, usize)> = BTreeMap::new();
+    for row in rows {
+        let (glyph, label, color) = state_parts(row.view.state);
+        let issue = row
+            .view
+            .item
+            .as_ref()
+            .map(|item| format!("{}#{}", item.repo, item.issue))
+            .unwrap_or_else(|| "—".into());
+        let name = row
+            .view
+            .agent
+            .clone()
+            .unwrap_or_else(|| "unassigned".into());
+        by_agent
+            .entry(name.clone())
+            .or_insert_with(|| {
+                (
+                    FleetAgent {
+                        name: name.into(),
+                        shortcut: "".into(),
+                        glyph: glyph.into(),
+                        glyph_color: color,
+                        detail: format!("{label} · {issue}").into(),
+                        active: false,
+                    },
+                    0,
+                )
+            })
+            .1 += 1;
+    }
+    by_agent
+        .into_values()
+        .map(|(mut agent, count)| {
+            if count > 1 {
+                agent.detail = format!("{} · {count} items", agent.detail).into();
             }
+            agent
         })
         .collect()
 }
