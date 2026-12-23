@@ -473,6 +473,7 @@ fn stage_rank(state: Option<ItemState>) -> Option<usize> {
 pub struct WorkItemRow {
     pub view: ItemView,
     pub title: SharedString,
+    pub elapsed: Option<SharedString>,
 }
 
 /// Work-items zone: header plus the kit row for each item.
@@ -523,7 +524,12 @@ pub fn work_items_panel(rows: &[WorkItemRow], active: usize) -> impl IntoElement
             .view
             .item
             .as_ref()
-            .map(|item| format!("{}/{}#{}", item.owner, item.repo, item.issue))
+            .map(|item| {
+                format!(
+                    "{}#{} · {}/{}",
+                    item.repo, item.issue, item.owner, item.repo
+                )
+            })
             .unwrap_or_else(|| "—".into());
         panel = panel.child(crate::kit::work_item_row(
             glyph.into(),
@@ -531,6 +537,7 @@ pub fn work_items_panel(rows: &[WorkItemRow], active: usize) -> impl IntoElement
             row.title.clone(),
             issue.into(),
             label.into(),
+            row.elapsed.clone(),
             index == active,
         ));
     }
@@ -552,7 +559,8 @@ pub fn work_items_panel(rows: &[WorkItemRow], active: usize) -> impl IntoElement
 
 /// Inspector zone (340px): the selected item's lifecycle and real details.
 /// It is only composed while an item is selected.
-pub fn inspector(view: &ItemView) -> impl IntoElement {
+pub fn inspector(row: &WorkItemRow) -> impl IntoElement {
+    let view = &row.view;
     let (glyph, label, color) = state_parts(view.state);
     let issue = view
         .item
@@ -566,14 +574,18 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
         .unwrap_or_else(|| "—".into());
     let mut lifecycle = div().flex().flex_col().text_color(rgb(TEXT));
     if let Some(rank) = stage_rank(view.state) {
+        let assigned = match &view.agent {
+            Some(agent) => format!("Assigned · {agent}"),
+            None => "Assigned".to_string(),
+        };
         let stages = [
-            "Queued",
-            "Assigned",
-            "Building",
-            "Verifying",
-            "Review pending",
-            "Merged",
-            "Released",
+            "Queued".to_string(),
+            assigned,
+            "Building".to_string(),
+            "Verifying".to_string(),
+            "Review pending".to_string(),
+            "Merged".to_string(),
+            "Released".to_string(),
         ];
         for (index, stage) in stages.iter().enumerate() {
             let (stage_glyph, stage_color) = if index < rank {
@@ -597,7 +609,7 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
                             .text_color(rgb(stage_color))
                             .child(stage_glyph),
                     )
-                    .child(div().flex_1().child(*stage)),
+                    .child(div().flex_1().child(stage.clone())),
             );
         }
     } else {
@@ -652,12 +664,7 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
                 .text_size(px(BODY_SIZE))
                 .font_weight(gpui::FontWeight(crate::theme::HEADING_WEIGHT as f32))
                 .line_height(px(20.0))
-                .child(
-                    view.item
-                        .as_ref()
-                        .map(|item| format!("Work item {}", item.issue))
-                        .unwrap_or_else(|| "No work item".into()),
-                ),
+                .child(row.title.clone()),
         )
         .child(
             div()
@@ -701,7 +708,7 @@ pub fn inspector(view: &ItemView) -> impl IntoElement {
         .children(
             [
                 ("Issue", issue),
-                ("Agent", "—".to_string()),
+                ("Agent", view.agent.clone().unwrap_or_else(|| "—".into())),
                 ("State", label.to_string()),
                 ("Branch", "—".to_string()),
                 ("Worktree", "—".to_string()),
@@ -757,34 +764,46 @@ impl Render for ThreeZonePreview {
             WorkItemRow {
                 view: make(122, ItemState::Queued),
                 title: "Fix release gate token validator".into(),
+                elapsed: None,
             },
             WorkItemRow {
-                view: make(131, ItemState::Building),
+                view: {
+                    let mut view = make(131, ItemState::Building);
+                    view.agent = Some("claude-opus".into());
+                    view
+                },
                 title: "GPUI shell spike: window + tabs".into(),
+                elapsed: Some("03:12".into()),
             },
             WorkItemRow {
                 view: make(140, ItemState::Verifying),
                 title: "Design token codegen from tokens.json".into(),
+                elapsed: Some("01:47".into()),
             },
             WorkItemRow {
                 view: make(141, ItemState::ReviewPending),
                 title: "Component kit + gallery view".into(),
+                elapsed: None,
             },
             WorkItemRow {
                 view: make(118, ItemState::Merged),
                 title: "egui inspector parity checklist".into(),
+                elapsed: None,
             },
             WorkItemRow {
                 view: make(115, ItemState::Parked),
                 title: "SSH remote device-host transport".into(),
+                elapsed: None,
             },
             WorkItemRow {
                 view: make(132, ItemState::Failed),
                 title: "CI gate failure on pricing work".into(),
+                elapsed: None,
             },
             WorkItemRow {
                 view: make(109, ItemState::Released),
                 title: "Release v2026.12.21".into(),
+                elapsed: None,
             },
         ];
         let agents = vec![
@@ -843,7 +862,7 @@ impl Render for ThreeZonePreview {
                     .min_h(px(0.0))
                     .child(fleet_sidebar(&agents, 0, 1, 1, 1))
                     .child(work_items_panel(&rows, 1))
-                    .child(inspector(&rows[1].view)),
+                    .child(inspector(&rows[1])),
             )
     }
 }

@@ -111,7 +111,7 @@ impl Render for Shell {
                                         window.focus(&this.inspector_focus, cx)
                                     }),
                                 )
-                                .child(inspector(&row.view))
+                                .child(inspector(row))
                                 .when(inspector_focused, |zone| zone.child(focus_ring())),
                         )
                     }),
