@@ -12,8 +12,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use spiral_gpui::shell::{
-    fleet_sidebar, inspector, title_bar, work_items_panel, working_tree_diff, TitleBarStatus,
-    WorkItemRow,
+    command_palette, fleet_sidebar, inspector, title_bar, work_items_panel, working_tree_diff,
+    PaletteCommand, TitleBarStatus, WorkItemRow,
 };
 
 use spiral_gpui::theme::{
@@ -28,6 +28,9 @@ struct Shell {
     inspector_focus: FocusHandle,
     root_focus: FocusHandle,
     focused_once: bool,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
 }
 
 impl Shell {
@@ -42,8 +45,35 @@ impl Shell {
             inspector_focus: cx.focus_handle().tab_stop(true).tab_index(2),
             root_focus: cx.focus_handle(),
             focused_once: false,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    Fleet,
+    Work,
+    Inspector,
+    Close,
+}
+
+const PALETTE: [(&str, &str, PaletteAction); 4] = [
+    ("Focus Fleet", "⌘1", PaletteAction::Fleet),
+    ("Focus Work items", "⌘2", PaletteAction::Work),
+    ("Focus Inspector", "⌘3", PaletteAction::Inspector),
+    ("Close palette", "esc", PaletteAction::Close),
+];
+
+fn palette_actions(query: &str) -> Vec<PaletteAction> {
+    let needle = query.to_lowercase();
+    PALETTE
+        .iter()
+        .filter(|(label, _, _)| label.to_lowercase().contains(&needle))
+        .map(|(_, _, action)| *action)
+        .collect()
 }
 
 impl Render for Shell {
@@ -117,10 +147,64 @@ impl Render for Shell {
                     }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if this.palette_open {
+                    match key {
+                        "escape" => this.palette_open = false,
+                        "up" => this.palette_selected = this.palette_selected.saturating_sub(1),
+                        "down" => {
+                            this.palette_selected = (this.palette_selected + 1)
+                                .min(palette_actions(&this.palette_query).len().saturating_sub(1))
+                        }
+                        "enter" => {
+                            match palette_actions(&this.palette_query)
+                                .get(this.palette_selected)
+                                .copied()
+                            {
+                                Some(PaletteAction::Fleet) => window.focus(&this.fleet_focus, cx),
+                                Some(PaletteAction::Work) => window.focus(&this.work_focus, cx),
+                                Some(PaletteAction::Inspector) if !this.items.is_empty() => {
+                                    window.focus(&this.inspector_focus, cx)
+                                }
+                                Some(PaletteAction::Close) | None => {}
+                                Some(PaletteAction::Inspector) => {}
+                            }
+                            this.palette_open = false;
+                        }
+                        "backspace" => {
+                            this.palette_query.pop();
+                            this.palette_selected = 0;
+                        }
+                        "p" if event.keystroke.modifiers.platform => this.palette_open = false,
+                        _ => {
+                            if event.keystroke.modifiers.platform {
+                                return;
+                            }
+                            if let Some(text) = &event.keystroke.key_char {
+                                if key != "space" {
+                                    this.palette_query.push_str(text);
+                                } else {
+                                    this.palette_query.push(' ');
+                                }
+                                this.palette_selected = 0;
+                            }
+                        }
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if !event.keystroke.modifiers.platform {
                     return;
                 }
-                let handle = match event.keystroke.key.as_str() {
+                if key == "p" {
+                    this.palette_open = true;
+                    this.palette_query.clear();
+                    this.palette_selected = 0;
+                    window.focus(&this.root_focus, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let handle = match key {
                     "1" => &this.fleet_focus,
                     "2" => &this.work_focus,
                     // No Inspector node exists while no item is selected.
@@ -130,6 +214,20 @@ impl Render for Shell {
                 window.focus(handle, cx);
                 cx.stop_propagation();
             }))
+            .when(self.palette_open, |root| {
+                let commands: Vec<PaletteCommand> = PALETTE
+                    .iter()
+                    .map(|(label, shortcut, _)| PaletteCommand {
+                        label: (*label).into(),
+                        shortcut: (*shortcut).into(),
+                    })
+                    .collect();
+                root.child(command_palette(
+                    &self.palette_query,
+                    self.palette_selected,
+                    &commands,
+                ))
+            })
     }
 }
 
