@@ -149,17 +149,15 @@ pub fn work_item_row(
                     ),
             )
             .child(label_badge(state, TEXT_SOFT))
-            .when_some(elapsed, |row, elapsed| {
-                row.child(
-                    div()
-                        .w(px(44.0))
-                        .text_right()
-                        .font_family(FONT_MONO)
-                        .text_size(px(CAPTION_SIZE))
-                        .text_color(rgb(TEXT_MUTED))
-                        .child(elapsed),
-                )
-            }),
+            .child(
+                div()
+                    .w(px(44.0))
+                    .text_right()
+                    .font_family(FONT_MONO)
+                    .text_size(px(CAPTION_SIZE))
+                    .text_color(rgb(TEXT_MUTED))
+                    .child(elapsed.unwrap_or_else(|| "—".into())),
+            ),
     )
 }
 

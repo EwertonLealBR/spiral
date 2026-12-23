@@ -123,7 +123,8 @@ impl Render for Shell {
                 let handle = match event.keystroke.key.as_str() {
                     "1" => &this.fleet_focus,
                     "2" => &this.work_focus,
-                    "3" => &this.inspector_focus,
+                    // No Inspector node exists while no item is selected.
+                    "3" if !this.items.is_empty() => &this.inspector_focus,
                     _ => return,
                 };
                 window.focus(handle, cx);
