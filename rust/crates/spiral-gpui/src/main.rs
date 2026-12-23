@@ -12,8 +12,8 @@ use gpui::{
 };
 use gpui_platform::application;
 use spiral_gpui::shell::{
-    command_palette, fleet_sidebar, inspector, title_bar, work_items_panel, working_tree_diff,
-    PaletteCommand, TitleBarStatus, WorkItemRow,
+    command_palette, fleet_sidebar, inspector, palette_entries, title_bar, work_items_panel,
+    working_tree_diff, PaletteAction, PaletteCommand, TitleBarStatus, WorkItemRow,
 };
 
 use spiral_gpui::theme::{
@@ -52,27 +52,12 @@ impl Shell {
     }
 }
 
-#[derive(Clone, Copy)]
-enum PaletteAction {
-    Fleet,
-    Work,
-    Inspector,
-    Close,
-}
-
-const PALETTE: [(&str, &str, PaletteAction); 4] = [
-    ("Focus Fleet", "⌘1", PaletteAction::Fleet),
-    ("Focus Work items", "⌘2", PaletteAction::Work),
-    ("Focus Inspector", "⌘3", PaletteAction::Inspector),
-    ("Close palette", "esc", PaletteAction::Close),
-];
-
-fn palette_actions(query: &str) -> Vec<PaletteAction> {
+fn palette_actions(query: &str, has_inspector: bool) -> Vec<PaletteAction> {
     let needle = query.to_lowercase();
-    PALETTE
-        .iter()
+    palette_entries(has_inspector)
+        .into_iter()
         .filter(|(label, _, _)| label.to_lowercase().contains(&needle))
-        .map(|(_, _, action)| *action)
+        .map(|(_, _, action)| action)
         .collect()
 }
 
@@ -153,29 +138,45 @@ impl Render for Shell {
                         "escape" => this.palette_open = false,
                         "up" => this.palette_selected = this.palette_selected.saturating_sub(1),
                         "down" => {
-                            this.palette_selected = (this.palette_selected + 1)
-                                .min(palette_actions(&this.palette_query).len().saturating_sub(1))
+                            this.palette_selected = (this.palette_selected + 1).min(
+                                palette_actions(&this.palette_query, !this.items.is_empty())
+                                    .len()
+                                    .saturating_sub(1),
+                            )
                         }
                         "enter" => {
-                            match palette_actions(&this.palette_query)
-                                .get(this.palette_selected)
-                                .copied()
-                            {
-                                Some(PaletteAction::Fleet) => window.focus(&this.fleet_focus, cx),
-                                Some(PaletteAction::Work) => window.focus(&this.work_focus, cx),
-                                Some(PaletteAction::Inspector) if !this.items.is_empty() => {
-                                    window.focus(&this.inspector_focus, cx)
+                            let action =
+                                palette_actions(&this.palette_query, !this.items.is_empty())
+                                    .get(this.palette_selected)
+                                    .copied();
+                            match action {
+                                Some(PaletteAction::Fleet) => {
+                                    window.focus(&this.fleet_focus, cx);
+                                    this.palette_open = false;
                                 }
-                                Some(PaletteAction::Close) | None => {}
-                                Some(PaletteAction::Inspector) => {}
+                                Some(PaletteAction::Work) => {
+                                    window.focus(&this.work_focus, cx);
+                                    this.palette_open = false;
+                                }
+                                Some(PaletteAction::Inspector) => {
+                                    window.focus(&this.inspector_focus, cx);
+                                    this.palette_open = false;
+                                }
+                                Some(PaletteAction::Close) => this.palette_open = false,
+                                None => {}
                             }
-                            this.palette_open = false;
                         }
                         "backspace" => {
                             this.palette_query.pop();
                             this.palette_selected = 0;
                         }
-                        "p" if event.keystroke.modifiers.platform => this.palette_open = false,
+                        "p" if event.keystroke.modifiers.platform
+                            && !event.keystroke.modifiers.shift
+                            && !event.keystroke.modifiers.alt
+                            && !event.keystroke.modifiers.control =>
+                        {
+                            this.palette_open = false
+                        }
                         _ => {
                             if event.keystroke.modifiers.platform {
                                 return;
@@ -196,7 +197,11 @@ impl Render for Shell {
                 if !event.keystroke.modifiers.platform {
                     return;
                 }
-                if key == "p" {
+                if key == "p"
+                    && !event.keystroke.modifiers.shift
+                    && !event.keystroke.modifiers.alt
+                    && !event.keystroke.modifiers.control
+                {
                     this.palette_open = true;
                     this.palette_query.clear();
                     this.palette_selected = 0;
@@ -215,11 +220,11 @@ impl Render for Shell {
                 cx.stop_propagation();
             }))
             .when(self.palette_open, |root| {
-                let commands: Vec<PaletteCommand> = PALETTE
-                    .iter()
+                let commands: Vec<PaletteCommand> = palette_entries(!self.items.is_empty())
+                    .into_iter()
                     .map(|(label, shortcut, _)| PaletteCommand {
-                        label: (*label).into(),
-                        shortcut: (*shortcut).into(),
+                        label: label.into(),
+                        shortcut: shortcut.into(),
                     })
                     .collect();
                 root.child(command_palette(

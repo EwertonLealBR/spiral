@@ -866,6 +866,29 @@ impl Render for ThreeZonePreview {
             )
     }
 }
+/// What a palette row does in the shell.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PaletteAction {
+    Fleet,
+    Work,
+    Inspector,
+    Close,
+}
+
+/// The palette's commands for the current shell state. The Inspector row is
+/// omitted when no item is selected, so every listed row can run.
+pub fn palette_entries(has_inspector: bool) -> Vec<(&'static str, &'static str, PaletteAction)> {
+    let mut entries = vec![
+        ("Focus Fleet", "⌘1", PaletteAction::Fleet),
+        ("Focus Work items", "⌘2", PaletteAction::Work),
+    ];
+    if has_inspector {
+        entries.push(("Focus Inspector", "⌘3", PaletteAction::Inspector));
+    }
+    entries.push(("Close palette", "esc", PaletteAction::Close));
+    entries
+}
+
 /// A palette command (SPR-2594). The stub ships only commands the shell can
 /// actually perform; more arrive with their screens.
 pub struct PaletteCommand {
@@ -939,6 +962,7 @@ pub fn command_palette(
         .flex_col()
         .items_center()
         .bg(rgb(GROUND).opacity(0.55))
+        .block_mouse_except_scroll()
         .child(
             div()
                 .mt(px(96.0))
@@ -978,18 +1002,13 @@ impl Render for PalettePreview {
         _window: &mut gpui::Window,
         _cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
-        let commands: Vec<PaletteCommand> = [
-            ("Focus Fleet", "⌘1"),
-            ("Focus Work items", "⌘2"),
-            ("Focus Inspector", "⌘3"),
-            ("Close palette", "esc"),
-        ]
-        .into_iter()
-        .map(|(label, shortcut)| PaletteCommand {
-            label: label.into(),
-            shortcut: shortcut.into(),
-        })
-        .collect();
+        let commands: Vec<PaletteCommand> = palette_entries(true)
+            .into_iter()
+            .map(|(label, shortcut, _)| PaletteCommand {
+                label: label.into(),
+                shortcut: shortcut.into(),
+            })
+            .collect();
         div()
             .relative()
             .flex()
