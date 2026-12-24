@@ -301,34 +301,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_wire_reader_returns_the_same_lines_as_the_fake() {
+    fn the_wire_reader_returns_the_same_lines_as_the_fake() -> io::Result<()> {
         for ending in ["\n", "\r\n", "\r"] {
             let input = ["data: ação", "", "data: B", "", ""].join(ending);
             for size in 1..=input.len() {
                 let mut reader = BufReader::with_capacity(size, input.as_bytes());
                 let mut after_cr = false;
                 for expected in ["data: ação", "", "data: B", ""] {
-                    let line = read_sse_line(&mut reader, &mut after_cr).unwrap();
+                    let line = read_sse_line(&mut reader, &mut after_cr)?;
                     assert_eq!(line.as_deref(), Some(expected));
                 }
-                assert_eq!(read_sse_line(&mut reader, &mut after_cr).unwrap(), None);
+                assert_eq!(read_sse_line(&mut reader, &mut after_cr)?, None);
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn mixed_endings_keep_blank_lines_and_the_unterminated_tail() {
+    fn mixed_endings_keep_blank_lines_and_the_unterminated_tail() -> io::Result<()> {
         let mut reader = &b"\r\n: ping\rdata: X\n\rdata: Y"[..];
         let mut after_cr = false;
         for expected in ["", ": ping", "data: X", "", "data: Y"] {
-            let line = read_sse_line(&mut reader, &mut after_cr).unwrap();
+            let line = read_sse_line(&mut reader, &mut after_cr)?;
             assert_eq!(line.as_deref(), Some(expected));
         }
-        assert_eq!(read_sse_line(&mut reader, &mut after_cr).unwrap(), None);
+        assert_eq!(read_sse_line(&mut reader, &mut after_cr)?, None);
+        Ok(())
     }
 
     #[test]
-    fn a_cr_dispatches_before_the_next_read_and_read_errors_propagate() {
+    fn a_cr_dispatches_before_the_next_read_and_read_errors_propagate() -> io::Result<()> {
         struct Broken;
         impl io::Read for Broken {
             fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
@@ -339,13 +341,14 @@ mod tests {
         let mut reader = BufReader::new(b"data: X\r\r".as_slice().chain(Broken));
         let mut after_cr = false;
         let mut next = || read_sse_line(&mut reader, &mut after_cr);
-        assert_eq!(next().unwrap().as_deref(), Some("data: X"));
-        assert_eq!(next().unwrap().as_deref(), Some(""));
+        assert_eq!(next()?.as_deref(), Some("data: X"));
+        assert_eq!(next()?.as_deref(), Some(""));
         assert_eq!(next().unwrap_err().kind(), io::ErrorKind::ConnectionReset);
 
         let mut partial = BufReader::new(b"data: unfinished".as_slice().chain(Broken));
         let error = read_sse_line(&mut partial, &mut false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        Ok(())
     }
 
     #[test]
